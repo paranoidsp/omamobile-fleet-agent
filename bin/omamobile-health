@@ -260,7 +260,28 @@ def c_user_config():
     return out or None
 
 
-COLLECTORS = {"system": c_system, "systemd": c_systemd, "gpu": c_gpu, "crash": c_crash, "battery": c_battery,
+def c_boot():
+    """How this boot went: time to reach the default target, slow-timer storms, pstore records, sound cards."""
+    out = {}
+    sh = run(["systemctl", "show", "-p", "FinishTimestampMonotonic", "-p", "UserspaceTimestampMonotonic"])
+    if sh:
+        kv = dict(l.split("=", 1) for l in sh.splitlines() if "=" in l)
+        fin = int(kv.get("FinishTimestampMonotonic") or 0)
+        out["boot_s"] = round(fin / 1e6, 1) if fin else None  # None = default target not reached (yet)
+        us = int(kv.get("UserspaceTimestampMonotonic") or 0)
+        out["kernel_s"] = round(us / 1e6, 1) if us else None
+    hr = run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager", "-g", "hrtimer: interrupt took"], timeout=20, ok=(0, 1))
+    out["hrtimer_slow"] = len([l for l in (hr or "").splitlines() if l.strip()]) if hr is not None else None
+    try:
+        out["pstore_files"] = len([f for f in os.listdir(p("/sys/fs/pstore")) if not f.startswith(".")])
+    except OSError:
+        out["pstore_files"] = None
+    cards = read("/proc/asound/cards")
+    out["sound_cards"] = len(re.findall(r"^\s*\d+\s+\[", cards, re.M)) if cards is not None else None
+    return out
+
+
+COLLECTORS = {"system": c_system, "boot": c_boot, "systemd": c_systemd, "gpu": c_gpu, "crash": c_crash, "battery": c_battery,
               "thermal": c_thermal, "resources": c_resources, "network": c_network, "packages": c_packages,
               "snapshots": c_snapshots, "user_config": c_user_config}
 
