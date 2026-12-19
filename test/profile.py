@@ -222,6 +222,9 @@ with tempfile.TemporaryDirectory() as t:
     ok(lost.require_password() == "set" and open(plog).read().strip() == "require-password remote",
        "lock: sudo omamobile-pattern require-password remote")
     os.environ["PATH"] = old_path
+    wf = lost.parse_wifi("*:Home:AA\\:BB\\:CC\\:DD\\:EE\\:01:70:36\n:Cafe\\: two:AA\\:BB\\:CC\\:DD\\:EE\\:02:40:6\n")
+    ok(wf["visible"] == 2 and wf["aps"][0]["bssid"] == "AA:BB:CC:DD:EE:01" and wf["aps"][0]["connected"]
+       and wf["aps"][1]["ssid"] == "Cafe: two", "nmcli terse Wi-Fi list parsed (escaped colons)")
     r = subprocess.run([sys.executable, LOST, "wipe"], env=env, capture_output=True, text=True)
     ok(r.returncode == 2, "there is no wipe command")
     r = subprocess.run([sys.executable, "-", "ring"], input=open(LOST).read(), env=env, capture_output=True, text=True)
