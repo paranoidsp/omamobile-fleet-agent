@@ -208,6 +208,20 @@ with tempfile.TemporaryDirectory() as t:
     ok(lost.nmea_fix("$GPGGA,123519,,,,,0,00,,,M,,M,,*47") is None, "no fix -> None")
     s_ = lost.nmea_fix("$GNGGA,010203,3352.000,S,15112.000,W,1,05,1.2,10,M,0,M,,*00")
     ok(s_["lat"] < 0 and s_["lon"] < 0, "south/west are negative")
+    # lock -> require the password next time, only when omamobile-pattern exists
+    fake = os.path.join(t, "fakebin")
+    os.makedirs(fake)
+    plog = os.path.join(t, "pattern.log")
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = fake
+    ok(lost.require_password() == "not-installed", "lock: no omamobile-pattern -> no-op")
+    for name, body in (("omamobile-pattern", f'echo "$@" >> {plog}\n'), ("sudo", 'shift; exec "$@"\n')):
+        w(fake, name, "#!/bin/sh\n" + body)
+        os.chmod(os.path.join(fake, name), 0o755)
+    os.environ["PATH"] = fake + ":" + old_path
+    ok(lost.require_password() == "set" and open(plog).read().strip() == "require-password remote",
+       "lock: sudo omamobile-pattern require-password remote")
+    os.environ["PATH"] = old_path
     r = subprocess.run([sys.executable, LOST, "wipe"], env=env, capture_output=True, text=True)
     ok(r.returncode == 2, "there is no wipe command")
     r = subprocess.run([sys.executable, "-", "ring"], input=open(LOST).read(), env=env, capture_output=True, text=True)

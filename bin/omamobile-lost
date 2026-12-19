@@ -11,8 +11,9 @@
                                              Runs as a transient user unit (omamobile-lost-ring) so it outlives
                                              the SSH session; restores volume and mute afterwards.
   omamobile-lost stop                        stop a ring early
-  omamobile-lost lock [--message TEXT]       lock the session now; TEXT is shown on the lock's glance view as a
-                                             critical notification (passes do-not-disturb)
+  omamobile-lost lock [--message TEXT]       lock the session now and, when omamobile-pattern is installed, make the
+                                             next unlock need the password, not the pattern; TEXT is shown on the
+                                             lock's glance view as a critical notification (passes do-not-disturb)
   omamobile-lost status                      locked?, ringing?, battery (JSON)
 
 Runs as the phone's desktop user; finds the Wayland/Hyprland session itself (like omamobile-remote). Root is
@@ -291,8 +292,19 @@ def locked():
     return out == "true" if rc == 0 and out in ("true", "false") else None
 
 
+def require_password():
+    """Next unlock needs the password, not the pattern (omamobile-omarchy >= 0.1.66-1.6 ships omamobile-pattern).
+    -> "set", "not-installed", or "failed: ..."."""
+    import shutil
+    if not shutil.which("omamobile-pattern"):
+        return "not-installed"
+    rc, out, err = run(["sudo", "-n", "omamobile-pattern", "require-password", "remote"])
+    return "set" if rc == 0 else f"failed: {(err or out)[:160]}"
+
+
 def cmd_lock(a):
     msg = a.get("message")
+    pw = require_password()
     if msg:
         run(["notify-send", "-u", "critical", "-a", "Owner", "-h", "boolean:resident:true", "Lost phone", msg])
     rc, out, err = run(["omarchy-shell", "lock", "lock"])
@@ -300,7 +312,8 @@ def cmd_lock(a):
         run(["omarchy-system-lock"])
     time.sleep(1)
     st = locked()
-    print(json.dumps({"locked": st, "message": bool(msg), "error": (err[:200] if st is not True else None)}))
+    print(json.dumps({"locked": st, "message": bool(msg), "password_required": pw,
+                      "error": (err[:200] if st is not True else None)}))
     return 0 if st else 1
 
 
