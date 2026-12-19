@@ -10,9 +10,9 @@ pass() { printf 'ok - %s\n' "$1"; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 { bash -n install && bash -n test/all; } || fail "shell parses"
-python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-health bin/omamobile-user test/offline.py \
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-health bin/omamobile-user bin/omamobile-profile bin/omamobile-lost test/offline.py test/profile.py \
   || fail "python parses"
-for f in bin/* install test/all test/offline.py PKGBUILD omamobile-fleet-agent.install vendor/systemd/system/*; do
+for f in bin/* install test/all test/offline.py test/profile.py PKGBUILD omamobile-fleet-agent.install vendor/systemd/system/*; do
   grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
 done
 pass "parse + SPDX"
@@ -22,7 +22,8 @@ if command -v shellcheck >/dev/null; then
 fi
 ./install "$tmp/root"
 r=$tmp/root
-for f in usr/bin/omamobile-health usr/bin/omamobile-user usr/share/omamobile-fleet-agent/version \
+for f in usr/bin/omamobile-health usr/bin/omamobile-user usr/bin/omamobile-profile usr/bin/omamobile-lost \
+         usr/share/omamobile-fleet-agent/version \
          usr/lib/systemd/system/omamobile-health.service usr/lib/systemd/system/omamobile-health.timer \
          usr/lib/systemd/system/omamobile-health-updates.service usr/lib/systemd/system/omamobile-health-updates.timer; do
   [[ -f $r/$f ]] || fail "install stages $f"
@@ -40,3 +41,4 @@ if command -v systemd-analyze >/dev/null; then
   pass "systemd-analyze verify"
 fi
 python3 -I test/offline.py "$r"
+python3 -I test/profile.py "$r"

@@ -23,3 +23,22 @@ No listening port and no cloud service: the host pulls over SSH. Stdlib Python o
 any architecture; run by `check()`).
 
 License: MIT.
+
+## Profiles (0.4.0): omamobile-profile
+
+A profile (`lab`, `carry`, ...) is a layer in the private config repo: `common/` -> `profiles/<p>/` ->
+`phones/<id>/`, a later layer winning, `<path>.omamobile-delete` whiteouts in every layer. `$HOME` files are
+applied by `omamobile-user`; a layer's `@system/` subtree (root files, on a short allowlist: `/etc/omamobile/**`,
+`omamobile-profile-*` sudoers drop-ins, `50-omamobile-profile*` sshd drop-ins, `60-omamobile-*` journald and
+logind drop-ins) by `omamobile-profile root-apply`, which records an undo first and can arm a timer that reverts
+by itself unless the caller disarms it (so an sshd or sudoers change cannot lock the fleet host out).
+`profiles/<p>/profile.toml` lists credentials the profile wants off the phone; the fleet host copies them off and
+verifies them before the phone removes exactly those files. `omamobile-profile switch <p>` on the phone asks for
+the owner's password (pkexec) when it leaves `carry` or turns the test unlock on. Values from `omamobile-set`
+live in the repo's `settings/` tree, which neither tool touches; a switch runs `omamobile-set reapply`.
+
+## omamobile-lost
+
+`locate` (GNSS fix, serving cell, visible Wi-Fi, battery; no online lookup), `ring` (loud + vibration even
+when muted, as a transient user unit, volume restored), `stop`, `lock [--message]` (critical notification on
+the lock's glance view), `status`. There is no wipe.

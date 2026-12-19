@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omamobile-lost: find, ring and lock this phone from the fleet host (over SSH). There is no wipe, on purpose.
+
+  omamobile-lost locate [--gnss SECONDS]     where the phone is, from what it can see (JSON): GNSS fix if the
+                                             modem has one (or --gnss: switch GNSS on for up to SECONDS, then
+                                             back off), serving cell (MCC/MNC/LAC/cell id), visible Wi-Fi
+                                             (SSID/BSSID/signal), connection, battery. Nothing leaves the phone
+                                             except to the caller: no online geolocation lookup.
+  omamobile-lost ring [--seconds N] [--sound FILE]   loud sound + vibration, even when muted; screen woken.
+                                             Runs as a transient user unit (omamobile-lost-ring) so it outlives
+                                             the SSH session; restores volume and mute afterwards.
+  omamobile-lost stop                        stop a ring early
+  omamobile-lost lock [--message TEXT]       lock the session now; TEXT is shown on the lock's glance view as a
+                                             critical notification (passes do-not-disturb)
+  omamobile-lost status                      locked?, ringing?, battery (JSON)
+
+Runs as the phone's desktop user; finds the Wayland/Hyprland session itself (like omamobile-remote). Root is
+used only through `sudo -n` for the modem location (ModemManager needs it) and, if the user cannot open it,
+the haptics input device.
+"""
+import glob
+import json
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+UID = os.getuid()
+RT = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}"
+HAPTICS = ("spmi_haptics", "Awinic AW8697 haptics")
+SOUNDS = ["/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga",
+          "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+          "/usr/share/sounds/freedesktop/stereo/bell.oga"]
+UNIT = "omamobile-lost-ring"
+# Root fallback when the user cannot open the haptics device: rumble DEVICE for SECONDS.
+RUMBLE_HELPER = r"""
+import fcntl, struct, sys, time
+fd = open(sys.argv[1], "r+b", buffering=0)
+e = bytearray(48)
+struct.pack_into("<HhH", e, 0, 0x50, -1, 0); struct.pack_into("<HH", e, 10, 800, 0); struct.pack_into("<HH", e, 16, 65535, 65535)
+fcntl.ioctl(fd, 0x40304580, e); i = struct.unpack_from("<h", e, 2)[0]
+t = time.time() + float(sys.argv[2])
+while time.time() < t:
+    fd.write(struct.pack("<qqHHi", 0, 0, 0x15, i, 1)); time.sleep(1.5)
+"""
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def session_env():
+    env = dict(os.environ, XDG_RUNTIME_DIR=RT)
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={RT}/bus")
+    if not env.get("WAYLAND_DISPLAY"):
+        ws = sorted(os.path.basename(p) for p in glob.glob(os.path.join(RT, "wayland-[0-9]*")) if not p.endswith(".lock"))
+        if ws:
+            env["WAYLAND_DISPLAY"] = ws[0]
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hs = sorted(glob.glob(os.path.join(RT, "hypr", "*")), key=os.path.getmtime, reverse=True)
+        if hs:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = os.path.basename(hs[0])
+    return env
+
+
+def run(args, env=None, timeout=20, inp=None):
+    try:
+        r = subprocess.run(args, env=env or session_env(), capture_output=True, text=True, timeout=timeout, input=inp)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+
+
+# ---------- locate ----------
+
+def nmea_fix(text):
+    """First GGA sentence with a fix -> dict, else None."""
+    for line in text.splitlines():
+        m = re.search(r"\$G[PLNAB]GGA,([^*]*)", line)
+        if not m:
+            continue
+        f = m.group(1).split(",")
+        if len(f) < 9 or not f[1] or not f[3] or f[5] in ("", "0"):
+            continue
+        lat = int(f[1][:2]) + float(f[1][2:]) / 60
+        lon = int(f[3][:3]) + float(f[3][3:]) / 60
+        return {"lat": round(-lat if f[2] == "S" else lat, 6), "lon": round(-lon if f[4] == "W" else lon, 6),
+                "quality": int(f[5]), "satellites": int(f[6] or 0), "hdop": float(f[7] or 0), "utc": f[0]}
+    return None
+
+
+def mm_location(gnss_wait=0):
+    out = {}
+    rc, lst, err = run(["mmcli", "-L", "-J"])
+    try:
+        modems = json.loads(lst).get("modem-list", []) if rc == 0 else []
+    except ValueError:
+        modems = []
+    if not modems:
+        return {"error": "no modem in ModemManager" + (f" ({err[:120]})" if err else "")}
+    m = modems[0].rsplit("/", 1)[-1]
+    rc, st, _ = run(["sudo", "-n", "mmcli", "-m", m, "--location-status", "-J"])
+    status = (json.loads(st).get("modem", {}).get("location", {}) if rc == 0 and st.startswith("{") else {})
+    out["capabilities"] = status.get("capabilities", [])
+    enabled = status.get("enabled", [])
+    out["enabled"] = enabled
+    turned_on = []
+    if "3gpp-lac-ci" in out["capabilities"] and "3gpp-lac-ci" not in enabled:
+        if run(["sudo", "-n", "mmcli", "-m", m, "--location-enable-3gpp"])[0] == 0:
+            turned_on.append("3gpp")
+    if gnss_wait and "gps-nmea" in out["capabilities"] and "gps-nmea" not in enabled:
+        if run(["sudo", "-n", "mmcli", "-m", m, "--location-enable-gps-nmea"])[0] == 0:
+            turned_on.append("gps-nmea")
+    deadline = time.time() + max(gnss_wait, 0)
+    while True:
+        rc, loc, err = run(["sudo", "-n", "mmcli", "-m", m, "--location-get", "-J"])
+        data = json.loads(loc).get("modem", {}).get("location", {}) if rc == 0 and loc.startswith("{") else {}
+        g = data.get("3gpp") or {}
+        if g:
+            out["cell"] = {k: g.get(k) for k in ("mcc", "mnc", "lac", "tac", "cid") if g.get(k) not in (None, "--", "")}
+        nmea = data.get("gps", {}).get("nmea") or []
+        fix = nmea_fix("\n".join(nmea) if isinstance(nmea, list) else str(nmea))
+        if fix:
+            out["gnss"] = fix
+            break
+        if time.time() >= deadline:
+            if gnss_wait:
+                out["gnss"] = {"fix": False, "waited_s": gnss_wait}
+            break
+        time.sleep(5)
+    for what in turned_on:  # leave the modem as we found it
+        run(["sudo", "-n", "mmcli", "-m", m, f"--location-disable-{what}"])
+    rc, info, _ = run(["mmcli", "-m", m, "-J"])
+    try:
+        g3 = json.loads(info)["modem"]
+        out["operator"] = g3.get("3gpp", {}).get("operator-name")
+        out["registration"] = g3.get("3gpp", {}).get("registration-state")
+        out["signal_pct"] = (g3.get("generic", {}).get("signal-quality") or {}).get("value")
+        out["access_tech"] = g3.get("generic", {}).get("access-technologies")
+    except (ValueError, KeyError):
+        pass
+    return out
+
+
+def wifi_scan():
+    rc, out, err = run(["nmcli", "-t", "-f", "IN-USE,SSID,BSSID,SIGNAL,CHAN", "device", "wifi", "list", "--rescan", "auto"], timeout=30)
+    if rc != 0:
+        return {"error": err[:160]}
+    aps = []
+    for line in out.splitlines():
+        parts = re.split(r"(?<!\\):", line)
+        if len(parts) < 9:
+            continue
+        inuse, ssid = parts[0], parts[1].replace("\\:", ":")
+        bssid = ":".join(parts[2:8]).replace("\\", "")
+        aps.append({"ssid": ssid, "bssid": bssid, "signal": int(parts[8] or 0), "chan": parts[9] if len(parts) > 9 else "",
+                    "connected": inuse == "*"})
+    aps.sort(key=lambda a: -a["signal"])
+    return {"visible": len(aps), "aps": aps[:12]}
+
+
+def battery():
+    for d in glob.glob("/sys/class/power_supply/*"):
+        try:
+            if open(os.path.join(d, "type")).read().strip() == "Battery":
+                cap = int(open(os.path.join(d, "capacity")).read())
+                st = open(os.path.join(d, "status")).read().strip()
+                return {"capacity": cap, "status": st}
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def cmd_locate(a):
+    res = {"at": now_iso(), "host": os.uname().nodename, "battery": battery()}
+    res["modem"] = mm_location(int(a.get("gnss", 0)))
+    res["wifi"] = wifi_scan()
+    rc, out, _ = run(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device"])
+    res["connections"] = [l for l in out.splitlines() if ":connected:" in l]
+    best = "gnss" if (res["modem"].get("gnss") or {}).get("lat") is not None else \
+        "cell+wifi" if res["modem"].get("cell") and res["wifi"].get("aps") else \
+        "cell" if res["modem"].get("cell") else "wifi" if res["wifi"].get("aps") else "none"
+    res["best"] = best
+    print(json.dumps(res, indent=1))
+    return 0
+
+
+# ---------- ring ----------
+
+def sink_state():
+    rc, out, _ = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    m = re.search(r"Volume:\s*([0-9.]+)", out)
+    return {"volume": m.group(1) if m else None, "muted": "MUTED" in out}
+
+
+def haptics_fd():
+    for d in sorted(glob.glob("/sys/class/input/event*")):
+        try:
+            name = open(d + "/device/name").read().strip()
+        except OSError:
+            continue
+        if name in HAPTICS:
+            path = "/dev/input/" + os.path.basename(d)
+            try:
+                return open(path, "r+b", buffering=0), path
+            except OSError:
+                return None, path
+    return None, None
+
+
+def rumble(fd, ms=800):
+    import fcntl
+    eff = bytearray(48)
+    struct.pack_into("<HhH", eff, 0, 0x50, -1, 0)  # FF_RUMBLE, id -1 (new)
+    struct.pack_into("<HH", eff, 10, ms, 0)
+    struct.pack_into("<HH", eff, 16, 0xFFFF, 0xFFFF)
+    fcntl.ioctl(fd, 0x40304580, eff)  # EVIOCSFF
+    eid = struct.unpack_from("<h", eff, 2)[0]
+    fd.write(struct.pack("<qqHHi", 0, 0, 0x15, eid, 1))  # EV_FF play
+
+
+def cmd_ring_run(a):
+    """The ring itself (inside the transient unit)."""
+    secs = int(a.get("seconds", 30))
+    sound = a.get("sound") or next((s for s in SOUNDS if os.path.exists(s)), None)
+    before = sink_state()
+    stop = {"now": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+    signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    fd, hpath = haptics_fd()
+    helper = None
+    if fd is None and hpath:  # not in the input group: a root helper rumbles for the same time
+        helper = subprocess.Popen(["sudo", "-n", "python3", "-c", RUMBLE_HELPER, hpath, str(secs)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run(["omarchy-shell", "lock", "wake"])
+    run(["notify-send", "-u", "critical", "-a", "Find my phone", "This phone is ringing", "Started from the owner's fleet host."])
+    end = time.time() + secs
+    player = None
+    try:
+        while time.time() < end and not stop["now"]:
+            run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+            run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "1.0"])
+            if fd is not None:
+                try:
+                    rumble(fd)
+                except OSError:
+                    fd = None
+            if sound and (player is None or player.poll() is not None):
+                player = subprocess.Popen(["pw-play", "--volume", "1.0", sound], env=session_env(),
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.5)
+    finally:
+        for p in (player, helper):
+            if p and p.poll() is None:
+                p.terminate()
+        if before["volume"] is not None:
+            run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", before["volume"]])
+        run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if before["muted"] else "0"])
+    return 0
+
+
+def cmd_ring(a):
+    me = os.path.abspath(sys.argv[0]) if sys.argv[0] not in ("-", "") else None
+    if not me or not os.path.isfile(me):
+        print("omamobile-lost: ring needs the script on disk (the fleet host writes it to $XDG_RUNTIME_DIR)", file=sys.stderr)
+        return 2
+    run(["systemctl", "--user", "stop", UNIT])
+    args = ["systemd-run", "--user", "--collect", f"--unit={UNIT}", "--quiet", sys.executable, me, "ring-run",
+            "--seconds", str(int(a.get("seconds", 30)))] + (["--sound", a["sound"]] if a.get("sound") else [])
+    rc, out, err = run(args)
+    print(json.dumps({"ringing": rc == 0, "seconds": int(a.get("seconds", 30)), "unit": UNIT, "before": sink_state(),
+                      "error": err[:200] if rc else None}))
+    return 0 if rc == 0 else 1
+
+
+def cmd_stop(_a):
+    rc, _, err = run(["systemctl", "--user", "stop", UNIT])
+    print(json.dumps({"stopped": rc == 0, "error": err[:200] if rc else None}))
+    return 0
+
+
+# ---------- lock ----------
+
+def locked():
+    rc, out, _ = run(["omarchy-shell", "lock", "isLocked"])
+    return out == "true" if rc == 0 and out in ("true", "false") else None
+
+
+def cmd_lock(a):
+    msg = a.get("message")
+    if msg:
+        run(["notify-send", "-u", "critical", "-a", "Owner", "-h", "boolean:resident:true", "Lost phone", msg])
+    rc, out, err = run(["omarchy-shell", "lock", "lock"])
+    if rc != 0 or locked() is not True:
+        run(["omarchy-system-lock"])
+    time.sleep(1)
+    st = locked()
+    print(json.dumps({"locked": st, "message": bool(msg), "error": (err[:200] if st is not True else None)}))
+    return 0 if st else 1
+
+
+def cmd_status(_a):
+    rc, out, _ = run(["systemctl", "--user", "is-active", UNIT])
+    print(json.dumps({"locked": locked(), "ringing": out == "active", "battery": battery(), "at": now_iso()}))
+    return 0
+
+
+def parse(argv):
+    a = {"cmd": argv[0] if argv else "status"}
+    it = iter(argv[1:])
+    for x in it:
+        if x in ("--seconds", "--sound", "--message", "--gnss"):
+            a[x[2:]] = next(it)
+        else:
+            raise SystemExit(f"omamobile-lost: unknown argument {x}\n\n{__doc__.strip()}")
+    return a
+
+
+def main(argv):
+    a = parse(argv)
+    fn = {"locate": cmd_locate, "ring": cmd_ring, "ring-run": cmd_ring_run, "stop": cmd_stop, "lock": cmd_lock,
+          "status": cmd_status}.get(a["cmd"])
+    if not fn:
+        print(__doc__.strip())
+        return 0 if a["cmd"] in ("-h", "--help", "help") else 2
+    return fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

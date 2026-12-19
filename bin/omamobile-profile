@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omamobile-profile: switch a phone between config profiles (lab, carry, ...) kept in the private config repo.
+
+All the differences between profiles are files in the repo; this tool only records which profile is active and
+applies the root-owned part. Layers (a later one wins; <path>.omamobile-delete is a whiteout in every layer):
+
+  common/   ->   profiles/<profile>/   ->   phones/<phone>/
+  <layer>/<path>            a file under $HOME (applied by omamobile-user, as the user)
+  <layer>/@system/<path>    a root-owned file under / (applied here, only on the allowlist below)
+  profiles/<p>/profile.toml credentials the profile wants off the phone (absent = [globs under $HOME])
+                            and whether the host puts vaulted ones back (restore = true)
+  settings/                 omamobile-set's values (never touched here or by omamobile-user)
+
+  omamobile-profile list | status | check [NAME]          (status/check: JSON, exit 0 = the phone matches)
+  omamobile-profile plan NAME                             what root-apply would change (JSON), changes nothing
+  omamobile-profile credentials NAME                      files profile.toml wants absent that exist (rel + sha256)
+  omamobile-profile remove-credentials NAME --list-b64 S  remove exactly these files (each with its sha256)
+  omamobile-profile switch NAME                           on the phone: root part (pkexec when it leaves carry or
+                                                          turns the test unlock on, else sudo -n), omamobile-user
+                                                          apply, omamobile-set reapply, check
+  root (sudo/pkexec):
+  omamobile-profile root-apply NAME [--arm SECONDS]       record NAME active, apply @system, arm an auto-revert
+  omamobile-profile disarm                                the caller got back in: cancel the auto-revert
+  omamobile-profile undo [ID]                             put back what a root-apply changed (also what the
+                                                          auto-revert timer runs)
+  omamobile-profile history
+
+Options: --repo DIR (default the user's mirror ~/.local/share/omamobile-user/repo), --phone NAME (default from
+the hostname, op7t-omamobile -> op7t), --user NAME (whose $HOME/mirror, for root commands; default $SUDO_USER or
+$PKEXEC_UID's user).
+
+@system allowlist (anything else is refused): /etc/omamobile/**; /etc/sudoers.d/omamobile-profile-* (visudo -cf,
+mode 0440); /etc/ssh/sshd_config.d/50-omamobile-profile*.conf (sshd -t after install, reverted if it fails);
+/etc/systemd/journald.conf.d/60-omamobile-*.conf (journald restarted); /etc/systemd/logind.conf.d/60-omamobile-*.conf.
+A file applied earlier and no longer in any layer is removed if unchanged; a whiteout removes the file even if
+something else made it (backed up in the undo record). Every root-apply writes its undo record before it changes
+anything; with --arm it starts a systemd timer that runs `undo ID` after SECONDS unless `disarm` comes first, so an
+sshd/sudoers change that locks the host out reverts itself.
+Stdlib only (Python >= 3.11).
+"""
+import base64
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from datetime import datetime, timezone
+
+PREFIX = os.environ.get("OMAMOBILE_PROFILE_ROOT", "")        # tests: a fake /
+NO_SYSTEMD = os.environ.get("OMAMOBILE_PROFILE_NO_SYSTEMD") == "1"  # tests: no reloads, no timers
+STATE_REL = "/var/lib/omamobile/profile"
+STATE = PREFIX + STATE_REL
+BIN_REL = STATE_REL + "/bin/omamobile-profile"              # the copy the revert timer runs
+WHITEOUT = ".omamobile-delete"
+SYSDIR = "@system"
+REVERT_UNIT = "omamobile-profile-revert"
+ALLOW = [  # (pattern, kind)
+    ("/etc/omamobile/*", "plain"),
+    ("/etc/sudoers.d/omamobile-profile-*", "sudoers"),
+    ("/etc/ssh/sshd_config.d/50-omamobile-profile*.conf", "sshd"),
+    ("/etc/systemd/journald.conf.d/60-omamobile-*.conf", "journald"),
+    ("/etc/systemd/logind.conf.d/60-omamobile-*.conf", "plain"),
+]
+DEFAULT_KEEP = [".ssh/authorized_keys", ".ssh/known_hosts*", ".ssh/*.pub", ".ssh/config"]
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def die(msg, rc=2):
+    print(f"omamobile-profile: {msg}", file=sys.stderr)
+    sys.exit(rc)
+
+
+def load_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def target_user(a):
+    name = a.get("user") or os.environ.get("SUDO_USER")
+    if not name and os.environ.get("PKEXEC_UID"):
+        name = pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+    if not name or os.geteuid() != 0:
+        return os.path.expanduser("~"), None
+    pw = pwd.getpwnam(name)
+    return pw.pw_dir, pw
+
+
+def home_of(a):
+    return a.get("home") or target_user(a)[0]
+
+
+def repo_of(a):
+    return a.get("repo") or os.path.join(home_of(a), ".local/share/omamobile-user/repo")
+
+
+def phone_of(a, repo):
+    if a.get("phone"):
+        return a["phone"]
+    h = socket.gethostname()
+    for c in (h, h[:-len("-omamobile")] if h.endswith("-omamobile") else None):
+        if c and os.path.isdir(os.path.join(repo, "phones", c)):
+            return c
+    return None
+
+
+def profiles(repo):
+    d = os.path.join(repo, "profiles")
+    return sorted(x for x in os.listdir(d) if os.path.isdir(os.path.join(d, x))) if os.path.isdir(d) else []
+
+
+def current():
+    return load_json(os.path.join(STATE, "current.json"), {}) or {}
+
+
+def profile_toml(repo, name):
+    p = os.path.join(repo, "profiles", name, "profile.toml")
+    if not os.path.isfile(p):
+        return {}
+    with open(p, "rb") as f:
+        return tomllib.load(f)
+
+
+# ---------- layers ----------
+
+def walk(base):
+    out = {}
+    if os.path.isdir(base):
+        for d, dirs, files in os.walk(base):
+            for n in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
+                full = os.path.join(d, n)
+                out[os.path.relpath(full, base)] = full
+    return out
+
+
+def system_layers(repo, profile, phone):
+    """-> ({abs path: src}, {abs path whited out}) for @system across common -> profile -> phone."""
+    dirs = [os.path.join(repo, "common", SYSDIR)]
+    if profile:
+        dirs.append(os.path.join(repo, "profiles", profile, SYSDIR))
+    if phone:
+        dirs.append(os.path.join(repo, "phones", phone, SYSDIR))
+    desired, whiteouts = {}, set()
+    for d in dirs:
+        for rel, src in walk(d).items():
+            path = "/" + rel
+            if rel.endswith(WHITEOUT):
+                path = path[:-len(WHITEOUT)]
+                desired.pop(path, None)
+                whiteouts.add(path)
+            else:
+                desired[path] = src
+                whiteouts.discard(path)
+    return desired, whiteouts
+
+
+def allowed(path):
+    norm = os.path.normpath(path)
+    if norm != path or ".." in path.split("/"):
+        return None
+    for pat, kind in ALLOW:
+        if fnmatch.fnmatch(path, pat) or (pat.endswith("/*") and path.startswith(pat[:-1])):
+            return kind
+    return None
+
+
+def digest_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def read_state(path):
+    p = PREFIX + path
+    if not os.path.lexists(p):
+        return {"exists": False}
+    data = open(p, "rb").read()
+    return {"exists": True, "b64": base64.b64encode(data).decode(), "mode": oct(os.stat(p).st_mode & 0o777)[2:],
+            "sha256": digest_bytes(data)}
+
+
+def write_state(path, st):
+    p = PREFIX + path
+    if st.get("exists"):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".omamobile-profile.tmp"
+        with open(tmp, "wb") as f:
+            f.write(base64.b64decode(st.get("b64", "")))
+        os.chmod(tmp, int(st.get("mode", "644"), 8))
+        if not PREFIX:
+            os.chown(tmp, 0, 0)
+        os.replace(tmp, p)
+    elif os.path.lexists(p):
+        os.unlink(p)
+
+
+def write_json(rel, data):
+    write_state(STATE_REL + "/" + rel, {"exists": True, "mode": "644",
+                                        "b64": base64.b64encode((json.dumps(data, indent=1, sort_keys=True) + "\n").encode()).decode()})
+
+
+def system_plan(repo, profile, phone):
+    """-> list of {path, action create|update|remove|keep, kind, want(b64), reason}; refusals in 'refused'."""
+    desired, whiteouts = system_layers(repo, profile, phone)
+    applied = load_json(os.path.join(STATE, "system-applied.json"), {}) or {}
+    rows, refused = [], []
+    for path, src in sorted(desired.items()):
+        kind = allowed(path)
+        if not kind:
+            refused.append(path)
+            continue
+        data = open(src, "rb").read()
+        mode = "440" if kind == "sudoers" else "644"
+        have = read_state(path)
+        if have["exists"] and have["sha256"] == digest_bytes(data) and have["mode"] == mode:
+            rows.append({"path": path, "action": "keep", "kind": kind})
+        else:
+            rows.append({"path": path, "action": "update" if have["exists"] else "create", "kind": kind,
+                         "want": {"exists": True, "b64": base64.b64encode(data).decode(), "mode": mode}})
+    for path in sorted(whiteouts):
+        kind = allowed(path)
+        if not kind:
+            refused.append(path + WHITEOUT)
+        elif read_state(path)["exists"]:
+            rows.append({"path": path, "action": "remove", "kind": kind, "reason": "whiteout", "want": {"exists": False}})
+    for path, sha in sorted(applied.items()):
+        if path in desired or path in whiteouts or not allowed(path):
+            continue
+        have = read_state(path)
+        if have["exists"] and have["sha256"] == sha:
+            rows.append({"path": path, "action": "remove", "kind": allowed(path), "reason": "no longer in any layer",
+                         "want": {"exists": False}})
+    return rows, refused
+
+
+def validate(path, kind):
+    """Run after a file is in place; -> error text or None."""
+    if PREFIX or NO_SYSTEMD:
+        return None
+    if kind == "sudoers":
+        r = subprocess.run(["visudo", "-cf", path], capture_output=True, text=True)
+        return None if r.returncode == 0 else (r.stdout + r.stderr).strip()[-300:]
+    if kind == "sshd":
+        r = subprocess.run(["sshd", "-t"], capture_output=True, text=True)
+        return None if r.returncode == 0 else (r.stdout + r.stderr).strip()[-300:]
+    return None
+
+
+def reload_for(kinds):
+    if PREFIX or NO_SYSTEMD:
+        return []
+    done = []
+    if "journald" in kinds:
+        subprocess.run(["systemctl", "restart", "systemd-journald"], check=False)
+        done.append("systemd-journald restarted")
+    if "sshd" in kinds:
+        subprocess.run(["systemctl", "reload", "sshd"], check=False)
+        done.append("sshd reloaded")
+    return done
+
+
+def arm(uid, seconds):
+    if NO_SYSTEMD or PREFIX:
+        write_json("armed.json", {"id": uid, "seconds": seconds, "at": now_iso()})
+        return
+    subprocess.run(["systemctl", "stop", REVERT_UNIT + ".timer", REVERT_UNIT + ".service"], capture_output=True)
+    subprocess.run(["systemd-run", f"--unit={REVERT_UNIT}", f"--on-active={seconds}", "--timer-property=AccuracySec=1s",
+                    "--collect", "--quiet", "/usr/bin/python3", BIN_REL, "undo", uid, "--reason", "auto-revert"], check=True)
+    write_json("armed.json", {"id": uid, "seconds": seconds, "at": now_iso()})
+
+
+def cmd_disarm(_a):
+    need_root()
+    if not (NO_SYSTEMD or PREFIX):
+        subprocess.run(["systemctl", "stop", REVERT_UNIT + ".timer"], capture_output=True)
+    armed = load_json(os.path.join(STATE, "armed.json"))
+    write_state(STATE_REL + "/armed.json", {"exists": False})
+    print(json.dumps({"disarmed": (armed or {}).get("id")}))
+    return 0
+
+
+def need_root():
+    if os.geteuid() != 0 and not PREFIX:
+        die("this command runs as root (sudo or pkexec)")
+
+
+def cmd_root_apply(a, name):
+    need_root()
+    repo = repo_of(a)
+    if name not in profiles(repo):
+        die(f"no profile {name!r} in {repo}/profiles (have: {', '.join(profiles(repo)) or 'none'})")
+    phone = phone_of(a, repo)
+    rows, refused = system_plan(repo, name, phone)
+    if refused:
+        die("not on the @system allowlist: " + ", ".join(refused), 1)
+    changes = [r for r in rows if r["action"] != "keep"]
+    cur = current()
+    uid = time.strftime("%Y%m%dT%H%M%S")
+    if a.get("dry_run"):
+        print(json.dumps({"profile": name, "from": cur.get("name"), "phone": phone, "changes": changes}, indent=1))
+        return 0
+    applied = load_json(os.path.join(STATE, "system-applied.json"), {}) or {}
+    undo = {"id": uid, "at": now_iso(), "from": cur.get("name"), "to": name, "current_before": cur,
+            "applied_before": applied, "files": [{"path": r["path"], "kind": r["kind"], "before": read_state(r["path"])} for r in changes]}
+    write_json(f"undo/{uid}.json", undo)   # before anything changes
+    if a.get("arm"):
+        arm(uid, int(a["arm"]))
+    errors = []
+    for r in changes:
+        write_state(r["path"], r["want"])
+        err = validate(PREFIX + r["path"], r["kind"]) if r["want"]["exists"] else None
+        if err:
+            errors.append(f"{r['path']}: {err}")
+            write_state(r["path"], next(f["before"] for f in undo["files"] if f["path"] == r["path"]))
+            continue
+        if r["want"]["exists"]:
+            applied[r["path"]] = digest_bytes(base64.b64decode(r["want"]["b64"]))
+        else:
+            applied.pop(r["path"], None)
+    for r in rows:
+        if r["action"] == "keep":
+            applied.setdefault(r["path"], read_state(r["path"]).get("sha256"))
+    write_json("system-applied.json", applied)
+    write_json("current.json", {"name": name, "applied_at": now_iso(), "id": uid, "phone": phone, "repo": repo,
+                                "host": socket.gethostname()})
+    res = {"profile": name, "from": cur.get("name"), "id": uid, "phone": phone, "armed": int(a["arm"]) if a.get("arm") else None,
+           "changes": [{"path": r["path"], "action": r["action"]} for r in changes], "errors": errors,
+           "reloaded": reload_for({r["kind"] for r in changes})}
+    print(json.dumps(res, indent=1))
+    return 1 if errors else 0
+
+
+def cmd_undo(a):
+    need_root()
+    d = os.path.join(STATE, "undo")
+    ids = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
+    uid = a["pos"][0] if a["pos"] else (ids[-1] if ids else None)
+    if not uid or uid not in ids:
+        die(f"no undo record {uid!r} (have: {', '.join(ids[-5:]) or 'none'})", 1)
+    rec = load_json(os.path.join(d, uid + ".json"))
+    for f in reversed(rec["files"]):
+        write_state(f["path"], f["before"])
+    write_json("system-applied.json", rec.get("applied_before") or {})
+    before = rec.get("current_before") or {}
+    if before:
+        write_json("current.json", dict(before, undone=uid, undone_at=now_iso()))
+    else:
+        write_state(STATE_REL + "/current.json", {"exists": False})
+    os.replace(os.path.join(d, uid + ".json"), os.path.join(d, uid + ".json.undone"))
+    armed = load_json(os.path.join(STATE, "armed.json"))
+    if armed and armed.get("id") == uid:
+        write_state(STATE_REL + "/armed.json", {"exists": False})
+    res = {"undone": uid, "profile_now": before.get("name"), "reason": a.get("reason") or "manual",
+           "files_restored": [f["path"] for f in rec["files"]], "reloaded": reload_for({f["kind"] for f in rec["files"]})}
+    print(json.dumps(res, indent=1))
+    subprocess.run(["logger", "-t", "omamobile-profile", f"undo {uid} ({res['reason']}): profile now {before.get('name')}"],
+                   capture_output=True)
+    return 0
+
+
+def cmd_history(_a):
+    d = os.path.join(STATE, "undo")
+    rows = []
+    for f in sorted(os.listdir(d) if os.path.isdir(d) else [], reverse=True):
+        rec = load_json(os.path.join(d, f), {}) or {}
+        rows.append({"id": rec.get("id"), "at": rec.get("at"), "from": rec.get("from"), "to": rec.get("to"),
+                     "undone": f.endswith(".undone"), "files": [x["path"] for x in rec.get("files", [])]})
+    print(json.dumps(rows, indent=1))
+    return 0
+
+
+# ---------- credentials ----------
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def credential_files(spec, home):
+    cr = spec.get("credentials") or {}
+    keep = list(cr.get("keep", [])) + DEFAULT_KEEP
+    out = {}
+    for pat in cr.get("absent", []):
+        if pat.startswith("/") or ".." in pat.split("/"):
+            die(f"credentials.absent {pat!r} must be relative to $HOME")
+        for p in glob.glob(os.path.join(home, pat), recursive=True, include_hidden=True):
+            files = [p] if not os.path.isdir(p) or os.path.islink(p) else [os.path.join(d, f) for d, _, fs in os.walk(p) for f in fs]
+            for f in files:
+                rel = os.path.relpath(f, home)
+                if rel.startswith("..") or any(fnmatch.fnmatch(rel, k) for k in keep):
+                    continue
+                if os.path.isfile(f) and not os.path.islink(f):
+                    out[rel] = sha256_file(f)
+    return [{"rel": r, "sha256": s} for r, s in sorted(out.items())]
+
+
+def cmd_remove_credentials(a, name):
+    home = home_of(a)
+    want = credential_files(profile_toml(repo_of(a), name), home)
+    present = {c["rel"]: c["sha256"] for c in want}
+    lst = json.loads(base64.b64decode(a.get("list_b64") or "W10="))
+    for r in lst:
+        if present.get(r["rel"]) != r["sha256"]:
+            die(f"credential {r['rel']} changed or is not listed by profiles/{name}/profile.toml; copy it off again", 1)
+    for r in lst:
+        os.unlink(os.path.join(home, r["rel"]))
+    print(json.dumps({"removed": [r["rel"] for r in lst], "left": sorted(set(present) - {r["rel"] for r in lst})}))
+    return 0
+
+
+# ---------- check ----------
+
+def check_report(a, name=None):
+    repo = repo_of(a)
+    cur = current()
+    name = name or cur.get("name")
+    phone = phone_of(a, repo)
+    rep = {"profile": name, "recorded": cur.get("name"), "phone": phone, "host": socket.gethostname(), "at": now_iso(),
+           "dev_unlock": os.path.exists(PREFIX + "/etc/omamobile/dev-unlock")}
+    if not name:
+        rep.update(ok=False, reason="no profile recorded")
+        return rep
+    rows, refused = system_plan(repo, name, phone) if os.path.isdir(repo) else ([], [])
+    creds = credential_files(profile_toml(repo, name), home_of(a)) if os.path.isdir(repo) else []
+    pending = [r for r in rows if r["action"] != "keep"]
+    rep.update(system_pending=[{"path": r["path"], "action": r["action"]} for r in pending], refused=refused,
+               credentials_present=[c["rel"] for c in creds], armed=load_json(os.path.join(STATE, "armed.json")))
+    problems = []
+    if cur.get("name") != name:
+        problems.append(f"recorded profile is {cur.get('name')!r}")
+    if pending:
+        problems.append(f"{len(pending)} @system file(s) differ")
+    if refused:
+        problems.append("refused paths in the repo")
+    if creds:
+        problems.append(f"{len(creds)} credential file(s) the profile wants absent")
+    if name == "carry" and rep["dev_unlock"]:
+        problems.append("carry with /etc/omamobile/dev-unlock present")
+    rep.update(ok=not problems, problems=problems)
+    return rep
+
+
+def cmd_switch(a, name):
+    """On the phone itself. The root part needs the owner's password whenever the switch could open the test unlock."""
+    cur = current().get("name")
+    repo = repo_of(a)
+    if name not in profiles(repo):
+        die(f"no profile {name!r} (have: {', '.join(profiles(repo)) or 'none'})")
+    desired, _ = system_layers(repo, name, phone_of(a, repo))
+    opens_unlock = "/etc/omamobile/dev-unlock" in desired
+    me = PREFIX + BIN_REL if os.path.isfile(PREFIX + BIN_REL) else os.path.abspath(sys.argv[0])
+    root_args = [me, "root-apply", name, "--user", pwd.getpwuid(os.getuid()).pw_name, "--repo", repo]
+    if a.get("phone"):
+        root_args += ["--phone", a["phone"]]
+    if cur == "carry" or opens_unlock:
+        auth = ["pkexec", "/usr/bin/python3"]   # always asks the owner's password (polkit admin rule), never sudo -n
+    else:
+        auth = ["sudo", "-n", "/usr/bin/python3"]
+    if os.environ.get("OMAMOBILE_PROFILE_AUTH"):
+        auth = os.environ["OMAMOBILE_PROFILE_AUTH"].split() + [sys.executable]
+    r = subprocess.run(auth + root_args)
+    if r.returncode != 0:
+        die(f"root part failed (rc {r.returncode}); nothing else changed", 1)
+    user = shutil.which("omamobile-user")
+    if user:
+        subprocess.run([user, "apply", "--force-whiteouts", "--repo", repo])
+    oset = shutil.which("omamobile-set")
+    if oset:
+        subprocess.run([oset, "reapply", "--actor", "profile", "--reason", f"switch to {name}"])
+    rep = check_report(a, name)
+    print(json.dumps(rep, indent=1))
+    return 0 if rep["ok"] else 1
+
+
+def parse(argv):
+    a = {"cmd": argv[0] if argv else "status", "pos": []}
+    it = iter(argv[1:])
+    for x in it:
+        if x in ("--dry-run", "-n"):
+            a["dry_run"] = True
+        elif x in ("--repo", "--phone", "--user", "--home", "--arm", "--list-b64", "--reason"):
+            a[x[2:].replace("-", "_")] = next(it)
+        elif x.startswith("-"):
+            die(f"unknown argument {x}\n\n{__doc__.strip()}")
+        else:
+            a["pos"].append(x)
+    return a
+
+
+def main(argv):
+    a = parse(argv)
+    cmd, pos = a["cmd"], a["pos"]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "list":
+        cur = current().get("name")
+        for p in profiles(repo_of(a)):
+            print(("* " if p == cur else "  ") + p)
+        return 0
+    if cmd in ("status", "check"):
+        rep = check_report(a, pos[0] if pos else None)
+        print(json.dumps(rep, indent=1))
+        return 0 if rep["ok"] else 1
+    if cmd == "history":
+        return cmd_history(a)
+    if cmd == "disarm":
+        return cmd_disarm(a)
+    if cmd == "undo":
+        return cmd_undo(a)
+    if not pos:
+        die(f"{cmd}: which profile?")
+    if cmd == "plan":
+        repo = repo_of(a)
+        rows, refused = system_plan(repo, pos[0], phone_of(a, repo))
+        print(json.dumps({"profile": pos[0], "system": rows and [{k: v for k, v in r.items() if k != "want"} for r in rows],
+                          "refused": refused, "credentials": credential_files(profile_toml(repo, pos[0]), home_of(a))}, indent=1))
+        return 0
+    if cmd == "credentials":
+        print(json.dumps(credential_files(profile_toml(repo_of(a), pos[0]), home_of(a)), indent=1))
+        return 0
+    if cmd == "remove-credentials":
+        return cmd_remove_credentials(a, pos[0])
+    if cmd == "root-apply":
+        return cmd_root_apply(a, pos[0])
+    if cmd == "switch":
+        return cmd_switch(a, pos[0])
+    die(f"unknown command {cmd!r}\n\n{__doc__.strip()}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

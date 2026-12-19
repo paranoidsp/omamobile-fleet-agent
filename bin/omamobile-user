@@ -3,7 +3,7 @@
 """omamobile-user: keep a person's own config files (dotfiles, app settings) in a private git repo and
 apply them to this phone's $HOME without ever clobbering a change made on the phone.
 
-  omamobile-user apply [--dry-run] [--adopt] [--repo DIR] [--phone NAME] [--host NAME]
+  omamobile-user apply [--dry-run] [--adopt] [--repo DIR] [--phone NAME] [--host NAME] [--profile NAME|none] [--force-whiteouts]
   omamobile-user capture [--manifest FILE] [--exclude FILE] [--manifest-b64 S] [--exclude-b64 S] > config.tar
   omamobile-user status
 
@@ -13,6 +13,10 @@ Repo layout (default ~/.local/share/omamobile-user/repo, a mirror the fleet host
                            <path>.omamobile-delete (a whiteout) means "common/<path> is not for this phone"
   manifest.txt             what 'capture' collects (paths relative to $HOME, one per line)
   exclude.txt              fnmatch patterns never captured (secrets, app state, files a package manages)
+  profiles/<profile>/      the active profile's layer, between common/ and the phone's (the phone's wins), same
+                           whiteouts; <profile> is --profile, else $OMAMOBILE_USER_PROFILE, else the one
+                           omamobile-profile recorded in /var/lib/omamobile/profile/current.json. A layer's @system/
+                           and profile.toml belong to omamobile-profile; settings/ belongs to omamobile-set.
 <phone> is --phone, else $OMAMOBILE_USER_PHONE, else the first of phones/<hostname>, phones/<hostname without
 "-omamobile"> that exists (op7t-omamobile -> phones/op7t). The older layout (home/ + hosts/<hostname>/home/) is
 still read.
@@ -20,7 +24,7 @@ still read.
 apply, per file: missing on the phone -> create; equal -> nothing; phone copy unchanged since the last apply ->
 update (old copy backed up under ~/.local/state/omamobile-user/backup/<time>/); phone copy edited since -> keep
 the phone's copy, put the repo's next to the state as conflicts/<path>, and report it. Files dropped from the
-repo are left alone; a whiteout removes a file only if it was applied by us and is unchanged (backed up first). --adopt (first apply on a phone): a file never applied before takes the repo's copy (backed
+repo are left alone; a whiteout removes a file only if it was applied by us and is unchanged (backed up first; --force-whiteouts, used by a profile switch, removes it whatever made it). --adopt (first apply on a phone): a file never applied before takes the repo's copy (backed
 up first) instead of counting as a conflict. capture never includes a file that looks like it holds a secret (tokens, private keys,
 password=...), files over 512 KiB, or anything matching exclude.txt; it reports what it skipped on stderr.
 Stdlib only.
@@ -138,21 +142,38 @@ def pick_phone(repo, phone=None, host=None):
     return (phone or None), None
 
 
-def layers(repo, phone=None, host=None):
-    """-> (desired {rel: src}, whiteouts {rel}, phone name, overlay dir). Overlay wins; whiteouts drop common files."""
+PROFILE_CURRENT = os.environ.get("OMAMOBILE_PROFILE_ROOT", "") + "/var/lib/omamobile/profile/current.json"
+LAYER_RESERVED = ("@system", "profile.toml")  # not $HOME files: omamobile-profile's root part and credential list
+
+
+def pick_profile(profile=None):
+    """--profile, else $OMAMOBILE_USER_PROFILE, else the one omamobile-profile recorded; "none" = no profile layer."""
+    p = profile or os.environ.get("OMAMOBILE_USER_PROFILE") or (load_json(PROFILE_CURRENT, {}) or {}).get("name")
+    return None if not p or p == "none" else p
+
+
+def layers(repo, phone=None, host=None, profile=None):
+    """-> (desired {rel: src}, whiteouts {rel}, phone name, phone overlay dir). Layers, a later one winning:
+    common/ -> profiles/<profile>/ -> phones/<phone>/. A whiteout drops the file of the layers below it; a later
+    layer can bring it back. @system/ and profile.toml at a layer's top are not $HOME files and are skipped."""
     common = os.path.join(repo, "common")
     if not os.path.isdir(common):
         common = os.path.join(repo, "home")
-    desired = walk(common)
     name, overlay = pick_phone(repo, phone, host)
-    whiteouts = set()
-    for rel, src in walk(overlay).items() if overlay else []:
-        if rel.endswith(WHITEOUT):
-            whiteouts.add(rel[:-len(WHITEOUT)])
-        else:
-            desired[rel] = src
-    for rel in whiteouts:
-        desired.pop(rel, None)
+    pname = pick_profile(profile)
+    pdir = os.path.join(repo, "profiles", pname) if pname else None
+    desired, whiteouts = {}, set()
+    for layer in [d for d in (common, pdir, overlay) if d and os.path.isdir(d)]:
+        for rel, src in walk(layer).items():
+            if rel.split(os.sep, 1)[0] in LAYER_RESERVED:
+                continue
+            if rel.endswith(WHITEOUT):
+                rel = rel[:-len(WHITEOUT)]
+                desired.pop(rel, None)
+                whiteouts.add(rel)
+            else:
+                desired[rel] = src
+                whiteouts.discard(rel)
     return desired, whiteouts, name, overlay
 
 
@@ -164,7 +185,7 @@ def cmd_apply(args):
     if not (os.path.isdir(os.path.join(repo, "common")) or os.path.isdir(os.path.join(repo, "home"))):
         print(f"omamobile-user: no repo at {repo} (nothing to apply)", file=sys.stderr)
         return 0
-    desired, whiteouts, phone, _ = layers(repo, args.get("phone"), host)
+    desired, whiteouts, phone, _ = layers(repo, args.get("phone"), host, args.get("profile"))
     applied_path = os.path.join(STATE, "applied.json")
     applied = load_json(applied_path, {})
     ts = time.strftime("%Y%m%dT%H%M%S")
@@ -174,7 +195,8 @@ def cmd_apply(args):
     for rel in sorted(whiteouts):
         dst = os.path.join(HOME, rel)
         try:
-            if rel in applied and os.path.lexists(dst) and not os.path.isdir(dst) and digest(dst) == applied[rel]:
+            if os.path.lexists(dst) and not os.path.isdir(dst) and (
+                    args.get("force_whiteouts") or (rel in applied and digest(dst) == applied[rel])):
                 res["removed"].append(rel)
                 if not dry:
                     place(dst, os.path.join(STATE, "backup", ts, rel))
@@ -210,7 +232,8 @@ def cmd_apply(args):
             new_applied[rel] = want
         except OSError as e:
             res["errors"].append(f"{rel}: {e}")
-    status = {"repo": repo, "repo_commit": repo_commit(repo), "host": host, "phone": phone, "at": now_iso(), "dry_run": dry,
+    status = {"repo": repo, "repo_commit": repo_commit(repo), "host": host, "phone": phone,
+              "profile": pick_profile(args.get("profile")), "at": now_iso(), "dry_run": dry,
               "created": len(res["created"]), "updated": len(res["updated"]), "removed": len(res["removed"]),
               "unchanged": res["unchanged"],
               "conflicts": res["conflicts"], "errors": res["errors"]}
@@ -292,11 +315,13 @@ def parse(argv):
     for x in it:
         if x in ("--dry-run", "-n"):
             a["dry_run"] = True
+        elif x == "--force-whiteouts":
+            a["force_whiteouts"] = True
         elif x == "--adopt":
             a["adopt"] = True
         elif x in ("--quiet", "-q"):
             a["verbose"] = False
-        elif x in ("--repo", "--host", "--phone", "--manifest", "--exclude", "--manifest-b64", "--exclude-b64"):
+        elif x in ("--repo", "--host", "--phone", "--profile", "--manifest", "--exclude", "--manifest-b64", "--exclude-b64"):
             a[x[2:].replace("-", "_")] = next(it)
         else:
             raise SystemExit(f"omamobile-user: unknown argument {x}\n\n{__doc__.strip()}")
