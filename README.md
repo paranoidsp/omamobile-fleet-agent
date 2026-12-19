@@ -1,0 +1,23 @@
+# omamobile-fleet-agent
+
+Makes an omamobile phone (Arch Linux ARM + Omarchy) a well-behaved fleet node: the host can see how it is doing
+and keep its owner's config in sync, from anywhere on the tailnet, with nothing listening on the phone.
+
+- **`omamobile-health`**: a JSON health snapshot, written to `/run/omamobile-health/health.json` every 5 minutes
+  by `omamobile-health.timer` (RAM only, ~0.5 s of CPU). Kernel, boot, uptime, slot, failed units, GPU faults
+  and hangs this boot, last boot's end (from omamobile-crash-forensics' `boots.tsv`), battery, hottest thermal
+  zone, memory/disk, IPv4 per interface, Tailscale state and MagicDNS name, Wi-Fi/LTE link, our package
+  versions, repository channel, pending updates (`omamobile-health-updates.timer`, `checkupdates` every 6 h,
+  never installs), newest snapshot, and the user-config sync status. `omamobile-health print` collects on demand.
+- **`omamobile-user`**: applies a person's private config repo (`home/`, `hosts/<hostname>/home/`) to `$HOME`.
+  It never overwrites a file edited on the phone: an edited file is kept and reported as a conflict; an untouched
+  one follows the repo (old copy backed up). `capture` produces a tar of the files listed in the repo's
+  `manifest.txt`, minus `exclude.txt`, anything that looks like a secret, binaries, and files over 512 KiB.
+
+Design and host tool (`tools/fleet status|run|collect|update|rollback|apply-config|capture-config`):
+[mobile-os docs/decisions/2026-12-19-fleet-management.md](https://github.com/paranoidsp/mobile-os) (private).
+
+No listening port and no cloud service: the host pulls over SSH. Stdlib Python only. Tests: `test/all` (offline,
+any architecture; run by `check()`).
+
+License: MIT.

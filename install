@@ -1,0 +1,21 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Stage omamobile-fleet-agent into DESTDIR. Enables its timers through vendor wants links; changes nothing on
+# the running system by itself.
+#   ./install DESTDIR
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+destination=${1:?Usage: ./install DESTDIR}
+[[ $destination == /* && $destination != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
+install -Dm755 bin/omamobile-health "$destination/usr/bin/omamobile-health"
+install -Dm755 bin/omamobile-user "$destination/usr/bin/omamobile-user"
+install -Dm644 version "$destination/usr/share/omamobile-fleet-agent/version"
+for u in omamobile-health.service omamobile-health.timer omamobile-health-updates.service omamobile-health-updates.timer; do
+  install -Dm644 "vendor/systemd/system/$u" "$destination/usr/lib/systemd/system/$u"
+done
+install -d "$destination/usr/lib/systemd/system/timers.target.wants"
+for t in omamobile-health.timer omamobile-health-updates.timer; do
+  ln -sfn "../$t" "$destination/usr/lib/systemd/system/timers.target.wants/$t"
+done
+install -Dm644 README.md "$destination/usr/share/doc/omamobile-fleet-agent/README.md"
+install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-fleet-agent/LICENSE"

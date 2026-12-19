@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omamobile-health: a small JSON health snapshot of this phone, for a fleet host to pull over SSH.
+
+  omamobile-health snapshot   write /run/omamobile-health/health.json (the timer runs this every 5 min)
+  omamobile-health print      collect now and print the JSON (what the host runs when the file is stale)
+  omamobile-health updates    refresh the pending-updates cache (checkupdates; network; the 6 h timer)
+  omamobile-health show       print the last snapshot
+
+No listening port, no cloud service: the host reads the file over SSH (Tailscale or USB).
+Stdlib only. Every collector is best effort: a missing tool or file gives null, never a failure.
+Env (tests): OMAMOBILE_HEALTH_ROOT prefixes /proc, /sys, /etc, /var, /run, /home paths; OMAMOBILE_HEALTH_NOEXEC=1
+skips external commands.
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+SCHEMA = 1
+ROOT = os.environ.get("OMAMOBILE_HEALTH_ROOT", "")
+NOEXEC = os.environ.get("OMAMOBILE_HEALTH_NOEXEC") == "1"
+RUN_DIR = ROOT + "/run/omamobile-health"
+CACHE_DIR = ROOT + "/var/cache/omamobile-health"
+VERSION_FILE = "/usr/share/omamobile-fleet-agent/version"
+
+
+def p(path):
+    return ROOT + path
+
+
+def read(path, default=None):
+    try:
+        with open(p(path), "rb") as f:
+            return f.read().decode("utf-8", "replace").strip("\x00\n ")
+    except OSError:
+        return default
+
+
+def run(cmd, timeout=15, ok=(0,)):
+    if NOEXEC:
+        return None
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode in ok else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def safe(fn):
+    try:
+        return fn()
+    except Exception as e:  # one broken collector must not lose the snapshot
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def c_system():
+    up = read("/proc/uptime")
+    uptime = float(up.split()[0]) if up else None
+    rel = read("/proc/sys/kernel/osrelease")
+    ver = read("/proc/sys/kernel/version")
+    model = read("/proc/device-tree/model")
+    compat = read("/proc/device-tree/compatible")
+    osr = {}
+    for line in (read("/etc/os-release", "") or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            osr[k] = v.strip('"')
+    load = (read("/proc/loadavg") or "").split()[:3]
+    cmdline = read("/proc/cmdline", "") or ""
+    slot = re.search(r"androidboot\.slot_suffix=(\S+)", cmdline)
+    return {
+        "hostname": read("/etc/hostname") or socket.gethostname(),
+        "model": model,
+        "compatible": compat.split("\x00") if compat else None,
+        "kernel": rel,
+        "kernel_version": ver,
+        "os": osr.get("PRETTY_NAME") or osr.get("ID"),
+        "boot_id": (read("/proc/sys/kernel/random/boot_id") or "")[:8] or None,
+        "uptime_s": int(uptime) if uptime is not None else None,
+        "booted_at": datetime.fromtimestamp(time.time() - uptime).astimezone().isoformat(timespec="seconds") if uptime else None,
+        "slot": slot.group(1) if slot else None,
+        "load": [float(x) for x in load] if load else None,
+    }
+
+
+def c_systemd():
+    state = run(["systemctl", "is-system-running"])
+    failed = run(["systemctl", "--failed", "--plain", "--no-legend", "--no-pager"])
+    units = [l.split()[0] for l in (failed or "").splitlines() if l.strip()]
+    return {"state": (state or "").strip() or None, "failed": units if failed is not None else None}
+
+
+def c_gpu():
+    out = run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager", "-g", "gpu fault|hangcheck|GPU hang|recover!"], timeout=20, ok=(0, 1))
+    lines = [l for l in (out or "").splitlines() if l.strip() and not l.startswith("-- ")]
+    faults = sum(1 for l in lines if "fault" in l)
+    hangs = sum(1 for l in lines if "hang" in l.lower() or "recover" in l)
+    dumps = 0
+    gdir = p("/var/lib/mobile-os/crash/gpu")
+    if os.path.isdir(gdir):
+        dumps = len(os.listdir(gdir))
+    return {"faults_this_boot": faults if out is not None else None, "hangs_this_boot": hangs if out is not None else None,
+            "last": lines[-1][:200] if lines else None, "devcoredumps_kept": dumps}
+
+
+def c_crash():
+    rows = (read("/var/lib/mobile-os/crash/boots.tsv", "") or "").splitlines()
+    rows = [r.split("\t") for r in rows if r and not r.startswith("#")]
+    if not rows:
+        return None
+    last = rows[-1]
+    unclean = [r for r in rows[-20:] if len(r) > 3 and r[3] not in ("clean", "first-record")]
+    return {"prev_end": last[3] if len(last) > 3 else None, "prev_uptime_s": last[4] if len(last) > 4 else None,
+            "unclean_in_last_20_boots": len(unclean), "boots_recorded": len(rows)}
+
+
+def c_battery():
+    base = p("/sys/class/power_supply")
+    out = {}
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return None
+    for n in names:
+        t = read(f"/sys/class/power_supply/{n}/type")
+        if t == "Battery" and "capacity" not in out:
+            g = lambda k: read(f"/sys/class/power_supply/{n}/{k}")  # noqa: E731
+            num = lambda k, s=1.0: (round(int(g(k)) / s, 2) if g(k) not in (None, "") and g(k).lstrip("-").isdigit() else None)  # noqa: E731
+            out.update({"supply": n, "capacity": num("capacity"), "status": g("status"),
+                        "voltage_v": num("voltage_now", 1e6), "current_ma": num("current_now", 1e3), "temp_c": num("temp", 10)})
+        elif t in ("USB", "Mains") and read(f"/sys/class/power_supply/{n}/online") == "1":
+            out["plugged"] = True
+    out.setdefault("plugged", False)
+    return out
+
+
+def c_thermal():
+    base = p("/sys/class/thermal")
+    best = None
+    try:
+        for z in os.listdir(base):
+            if not z.startswith("thermal_zone"):
+                continue
+            v = read(f"/sys/class/thermal/{z}/temp")
+            if v and v.lstrip("-").isdigit():
+                t = int(v) / 1000
+                if best is None or t > best[0]:
+                    best = (t, read(f"/sys/class/thermal/{z}/type"))
+    except OSError:
+        return None
+    return {"max_c": best[0], "zone": best[1]} if best else None
+
+
+def c_resources():
+    mem = {}
+    for line in (read("/proc/meminfo", "") or "").splitlines():
+        k, _, v = line.partition(":")
+        if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+            mem[k] = int(v.split()[0]) // 1024
+    disk = None
+    try:
+        st = os.statvfs(p("/") if ROOT else "/")
+        disk = {"root_free_gb": round(st.f_bavail * st.f_frsize / 2**30, 1),
+                "root_used_pct": round(100 * (1 - st.f_bavail / st.f_blocks), 1) if st.f_blocks else None}
+    except OSError:
+        pass
+    return {"mem_mb": mem or None, "disk": disk}
+
+
+def c_network():
+    ifs = {}
+    out = run(["ip", "-j", "-4", "addr"])
+    if out:
+        for i in json.loads(out):
+            if i.get("ifname") == "lo":
+                continue
+            addrs = [a["local"] for a in i.get("addr_info", []) if a.get("family") == "inet"]
+            if addrs:
+                ifs[i["ifname"]] = addrs
+    ts = None
+    tj = run(["tailscale", "status", "--json", "--peers=false"])
+    if tj:
+        try:
+            d = json.loads(tj)
+            s = d.get("Self") or {}
+            ts = {"state": d.get("BackendState"), "dns_name": (s.get("DNSName") or "").rstrip(".") or None,
+                  "ips": d.get("TailscaleIPs"), "online": s.get("Online"), "needs_login": bool(d.get("AuthURL")) or d.get("BackendState") == "NeedsLogin",
+                  "tags": s.get("Tags"), "version": d.get("Version")}
+        except ValueError:
+            ts = {"error": "bad tailscale json"}
+    nm = run(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device"])
+    links = {}
+    for line in (nm or "").splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[0] in ("wifi", "gsm", "ethernet"):
+            links[parts[0]] = {"state": parts[1], "connection": parts[2] or None}
+    return {"ipv4": ifs or None, "tailscale": ts, "links": links or None,
+            "tailscaled_enabled": (run(["systemctl", "is-enabled", "tailscaled"]) or "").strip() or None}
+
+
+def c_packages():
+    q = run(["pacman", "-Q"])
+    pk = {}
+    for line in (q or "").splitlines():
+        n, _, v = line.partition(" ")
+        pk[n] = v
+    ours = {n: v for n, v in pk.items() if n.startswith(("omamobile", "mobile-os", "linux-sm8150"))}
+    channel = None
+    ml = read("/etc/pacman.d/omamobile-sm8150-mirrorlist")
+    if ml:
+        for line in ml.splitlines():
+            m = re.match(r"\s*Server\s*=\s*\S*/releases/download/([A-Za-z0-9_-]+)", line)
+            if m:
+                channel = m.group(1)
+                break
+    upd = None
+    try:
+        with open(CACHE_DIR + "/updates.json") as f:
+            upd = json.load(f)
+    except (OSError, ValueError):
+        pass
+    return {"count": len(pk) if q else None, "ours": ours or None, "channel": channel,
+            "repo_enabled": ml is not None, "updates": upd}
+
+
+def c_snapshots():
+    names = []
+    try:
+        d = p("/.snapshots")
+        names = sorted(os.listdir(d), key=lambda n: os.stat(os.path.join(d, n)).st_mtime)
+    except OSError:
+        pass
+    default = run(["btrfs", "subvolume", "get-default", "/"])
+    return {"default_subvol": default.split()[-1] if default else None, "count": len(names),
+            "newest": names[-1] if names else None}
+
+
+def c_user_config():
+    out = {}
+    try:
+        homes = os.listdir(p("/home"))
+    except OSError:
+        return None
+    for h in homes:
+        f = p(f"/home/{h}/.local/state/omamobile-user/status.json")
+        try:
+            with open(f) as fh:
+                out[h] = json.load(fh)
+        except (OSError, ValueError):
+            continue
+    return out or None
+
+
+COLLECTORS = {"system": c_system, "systemd": c_systemd, "gpu": c_gpu, "crash": c_crash, "battery": c_battery,
+              "thermal": c_thermal, "resources": c_resources, "network": c_network, "packages": c_packages,
+              "snapshots": c_snapshots, "user_config": c_user_config}
+
+
+def collect():
+    t0 = time.monotonic()
+    d = {"schema": SCHEMA, "generated_at": now_iso(), "agent": read(VERSION_FILE)}
+    for k, fn in COLLECTORS.items():
+        d[k] = safe(fn)
+    d["collect_s"] = round(time.monotonic() - t0, 2)
+    return d
+
+
+def write_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def updates():
+    out = ""
+    if not NOEXEC:
+        try:
+            r = subprocess.run(["checkupdates"], capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"omamobile-health: checkupdates: {e}", file=sys.stderr)
+            return 1
+        if r.returncode not in (0, 2):  # 2 = nothing to update
+            print(f"omamobile-health: checkupdates rc={r.returncode}: {r.stderr.strip()[:200]}", file=sys.stderr)
+            return 1
+        out = r.stdout
+    items = [l.strip() for l in out.splitlines() if l.strip()]
+    write_atomic(CACHE_DIR + "/updates.json", {"checked_at": now_iso(), "count": len(items), "items": items[:200]})
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "print"
+    if cmd == "snapshot":
+        write_atomic(RUN_DIR + "/health.json", collect())
+    elif cmd in ("print", "--print"):
+        json.dump(collect(), sys.stdout, indent=1, sort_keys=True)
+        print()
+    elif cmd == "show":
+        try:
+            with open(RUN_DIR + "/health.json") as f:
+                sys.stdout.write(f.read())
+        except OSError:
+            print("no snapshot yet; run: omamobile-health snapshot", file=sys.stderr)
+            return 1
+    elif cmd == "updates":
+        return updates()
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

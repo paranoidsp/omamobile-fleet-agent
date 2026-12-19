@@ -1,0 +1,42 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline tests for omamobile-fleet-agent (run by check(); any architecture): parse, SPDX headers,
+# ShellCheck (when available), staged layout + unit wiring, then test/offline.py against a fake phone and a
+# temporary $HOME.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+{ bash -n install && bash -n test/all; } || fail "shell parses"
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-health bin/omamobile-user test/offline.py \
+  || fail "python parses"
+for f in bin/* install test/all test/offline.py PKGBUILD omamobile-fleet-agent.install vendor/systemd/system/*; do
+  grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
+done
+pass "parse + SPDX"
+if command -v shellcheck >/dev/null; then
+  shellcheck -s bash install test/all omamobile-fleet-agent.install || fail shellcheck
+  pass shellcheck
+fi
+./install "$tmp/root"
+r=$tmp/root
+for f in usr/bin/omamobile-health usr/bin/omamobile-user usr/share/omamobile-fleet-agent/version \
+         usr/lib/systemd/system/omamobile-health.service usr/lib/systemd/system/omamobile-health.timer \
+         usr/lib/systemd/system/omamobile-health-updates.service usr/lib/systemd/system/omamobile-health-updates.timer; do
+  [[ -f $r/$f ]] || fail "install stages $f"
+done
+for t in omamobile-health.timer omamobile-health-updates.timer; do
+  [[ -f $r/usr/lib/systemd/system/timers.target.wants/$(readlink "$r/usr/lib/systemd/system/timers.target.wants/$t") ]] || fail "$t enabled"
+done
+grep -qx 'ExecStart=/usr/bin/omamobile-health snapshot' "$r/usr/lib/systemd/system/omamobile-health.service" || fail "unit runs snapshot"
+grep -qE '^Listen' "$r"/usr/lib/systemd/system/*.service "$r"/usr/lib/systemd/system/*.timer && fail "no listening sockets"
+pass "install stages the layout, timers enabled, no sockets"
+if command -v systemd-analyze >/dev/null; then
+  out=$(SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no "$r"/usr/lib/systemd/system/omamobile-health*.service 2>&1 \
+    | grep -v -E 'is not executable|not found|Unit .* not found' || true)
+  [[ -z $out ]] || fail "systemd-analyze verify: $out"
+  pass "systemd-analyze verify"
+fi
+python3 -I test/offline.py "$r"

@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omamobile-user: keep a person's own config files (dotfiles, app settings) in a private git repo and
+apply them to this phone's $HOME without ever clobbering a change made on the phone.
+
+  omamobile-user apply [--dry-run] [--adopt] [--repo DIR] [--host NAME]
+  omamobile-user capture [--manifest FILE] [--exclude FILE] [--manifest-b64 S] [--exclude-b64 S] > config.tar
+  omamobile-user status
+
+Repo layout (default ~/.local/share/omamobile-user/repo, a mirror the fleet host updates):
+  home/                    files as they sit under $HOME (symlinks kept as symlinks)
+  hosts/<hostname>/home/   per-phone overrides, win over home/
+  manifest.txt             what 'capture' collects (paths relative to $HOME, one per line)
+  exclude.txt              fnmatch patterns never captured (secrets, app state, files a package manages)
+
+apply, per file: missing on the phone -> create; equal -> nothing; phone copy unchanged since the last apply ->
+update (old copy backed up under ~/.local/state/omamobile-user/backup/<time>/); phone copy edited since -> keep
+the phone's copy, put the repo's next to the state as conflicts/<path>, and report it. Files dropped from the
+repo are left alone. --adopt (first apply on a phone): a file never applied before takes the repo's copy (backed
+up first) instead of counting as a conflict. capture never includes a file that looks like it holds a secret (tokens, private keys,
+password=...), files over 512 KiB, or anything matching exclude.txt; it reports what it skipped on stderr.
+Stdlib only.
+"""
+import base64
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tarfile
+import time
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "omamobile-user")
+DEFAULT_REPO = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "omamobile-user/repo")
+MAX_BYTES = 512 * 1024
+SECRET_RE = re.compile(
+    rb"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{10,}|\bsk-[A-Za-z0-9]{20,}"
+    rb"|tskey-[A-Za-z0-9-]{10,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}"
+    rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----|\"(access|refresh|id)_token\"\s*:|oauth_token\s*:"
+    rb"|(?im:(?:^|[\s\"'{,;])(password|passwd|secret|api[_-]?key|auth[_-]?token)[\"']?\s*[=:]\s*[\"']?[A-Za-z0-9+/_.-]{8,}))")
+ALWAYS_EXCLUDE = ["*.sqlite*", "*.db", "*/Cache/*", "*/cache/*", "*.lock", "*.log", "*/.git/*", "*.pyc",
+                  "*credential*", "*token*", "*secret*", "*/gh/hosts.yml", "*.pem", "*.key", "*id_rsa*", "*id_ed25519*"]
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def digest(path):
+    if os.path.islink(path):
+        return "link:" + os.readlink(path)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def walk(base):
+    out = {}
+    if not os.path.isdir(base):
+        return out
+    for d, dirs, files in os.walk(base):
+        for name in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
+            full = os.path.join(d, name)
+            out[os.path.relpath(full, base)] = full
+    return out
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def place(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst) and (os.path.islink(dst) or os.path.islink(src) or os.path.isdir(dst)):
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            shutil.rmtree(dst)
+        else:
+            os.unlink(dst)
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    else:
+        tmp = dst + ".omamobile-user.tmp"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+
+
+def repo_commit(repo):
+    head = os.path.join(repo, ".git", "HEAD")
+    try:
+        ref = open(head).read().strip()
+        if ref.startswith("ref: "):
+            p = os.path.join(repo, ".git", ref[5:])
+            if os.path.exists(p):
+                return open(p).read().strip()[:12]
+            for line in open(os.path.join(repo, ".git", "packed-refs")):
+                if line.rstrip().endswith(ref[5:]):
+                    return line.split()[0][:12]
+        return ref[:12]
+    except OSError:
+        return None
+
+
+def cmd_apply(args):
+    repo = args.get("repo") or DEFAULT_REPO
+    host = args.get("host") or socket.gethostname()
+    dry = args.get("dry_run", False)
+    adopt = args.get("adopt", False)
+    if not os.path.isdir(os.path.join(repo, "home")):
+        print(f"omamobile-user: no repo at {repo} (nothing to apply)", file=sys.stderr)
+        return 0
+    desired = walk(os.path.join(repo, "home"))
+    desired.update(walk(os.path.join(repo, "hosts", host, "home")))
+    applied_path = os.path.join(STATE, "applied.json")
+    applied = load_json(applied_path, {})
+    ts = time.strftime("%Y%m%dT%H%M%S")
+    res = {"created": [], "updated": [], "unchanged": 0, "conflicts": [], "errors": []}
+    new_applied = dict(applied)
+    for rel, src in sorted(desired.items()):
+        dst = os.path.join(HOME, rel)
+        try:
+            want = digest(src)
+            if not os.path.lexists(dst):
+                res["created"].append(rel)
+                if not dry:
+                    place(src, dst)
+            elif os.path.isdir(dst) and not os.path.islink(dst):
+                res["conflicts"].append(rel + " (directory on phone)")
+                continue
+            else:
+                have = digest(dst)
+                if have == want:
+                    res["unchanged"] += 1
+                elif applied.get(rel) == have or (adopt and rel not in applied):
+                    res["updated"].append(rel)
+                    if not dry:
+                        place(dst, os.path.join(STATE, "backup", ts, rel))
+                        place(src, dst)
+                else:
+                    res["conflicts"].append(rel)
+                    if not dry:
+                        place(src, os.path.join(STATE, "conflicts", rel))
+                    continue
+            new_applied[rel] = want
+        except OSError as e:
+            res["errors"].append(f"{rel}: {e}")
+    status = {"repo": repo, "repo_commit": repo_commit(repo), "host": host, "at": now_iso(), "dry_run": dry,
+              "created": len(res["created"]), "updated": len(res["updated"]), "unchanged": res["unchanged"],
+              "conflicts": res["conflicts"], "errors": res["errors"]}
+    if not dry:
+        save_json(applied_path, new_applied)
+        save_json(os.path.join(STATE, "status.json"), status)
+    if args.get("verbose", True):
+        for k in ("created", "updated"):
+            for rel in res[k]:
+                print(f"{'would ' if dry else ''}{k[:-1]:7} {rel}")
+        for rel in res["conflicts"]:
+            print(f"conflict {rel} (phone copy edited; repo copy in {STATE}/conflicts/)")
+        for e in res["errors"]:
+            print(f"error   {e}")
+    print(json.dumps({k: v for k, v in status.items() if k not in ("repo",)}))
+    return 1 if res["errors"] else 0
+
+
+def read_list(text):
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+
+
+def cmd_capture(args):
+    def get(name):
+        if args.get(name + "_b64"):
+            return base64.b64decode(args[name + "_b64"]).decode()
+        if args.get(name):
+            return open(args[name]).read()
+        p = os.path.join(DEFAULT_REPO, name + ".txt")
+        return open(p).read() if os.path.exists(p) else ""
+    manifest, exclude = read_list(get("manifest")), read_list(get("exclude")) + ALWAYS_EXCLUDE
+    skipped, n = [], 0
+    buf = sys.stdout.buffer
+    with tarfile.open(fileobj=buf, mode="w|") as tar:
+        for entry in manifest:
+            base = os.path.join(HOME, entry)
+            if not os.path.lexists(base):
+                continue
+            files = {entry: base} if (os.path.isfile(base) or os.path.islink(base)) else \
+                {os.path.join(entry, r): f for r, f in walk(base).items()}
+            for rel, full in sorted(files.items()):
+                if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch("/" + rel, pat) for pat in exclude):
+                    skipped.append((rel, "excluded"))
+                    continue
+                if not os.path.islink(full):
+                    try:
+                        size = os.path.getsize(full)
+                        if size > MAX_BYTES:
+                            skipped.append((rel, f"{size // 1024} KiB > 512"))
+                            continue
+                        data = open(full, "rb").read()
+                    except OSError as e:
+                        skipped.append((rel, f"unreadable: {e.strerror}"))
+                        continue
+                    if SECRET_RE.search(data):
+                        skipped.append((rel, "looks like a secret"))
+                        continue
+                    if b"\x00" in data[:8192]:
+                        skipped.append((rel, "binary"))
+                        continue
+                tar.add(full, arcname="home/" + rel, recursive=False)
+                n += 1
+    for rel, why in skipped:
+        if why != "excluded":
+            print(f"skip {rel}: {why}", file=sys.stderr)
+    print(f"captured {n} files, skipped {len(skipped)} ({sum(1 for s in skipped if s[1] == 'excluded')} excluded)", file=sys.stderr)
+    return 0
+
+
+def cmd_status(_args):
+    st = load_json(os.path.join(STATE, "status.json"), None)
+    print(json.dumps(st, indent=1) if st else "never applied")
+    return 0
+
+
+def parse(argv):
+    a = {"cmd": argv[0] if argv else "status"}
+    it = iter(argv[1:])
+    for x in it:
+        if x in ("--dry-run", "-n"):
+            a["dry_run"] = True
+        elif x == "--adopt":
+            a["adopt"] = True
+        elif x in ("--quiet", "-q"):
+            a["verbose"] = False
+        elif x in ("--repo", "--host", "--manifest", "--exclude", "--manifest-b64", "--exclude-b64"):
+            a[x[2:].replace("-", "_")] = next(it)
+        else:
+            raise SystemExit(f"omamobile-user: unknown argument {x}\n\n{__doc__.strip()}")
+    return a
+
+
+def main(argv):
+    a = parse(argv)
+    fn = {"apply": cmd_apply, "capture": cmd_capture, "status": cmd_status}.get(a["cmd"])
+    if not fn:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

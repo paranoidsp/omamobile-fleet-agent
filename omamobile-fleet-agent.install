@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# The timers are enabled by the package's wants links; start them now so a snapshot exists right away.
+post_install() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl start omamobile-health.timer omamobile-health-updates.timer >/dev/null 2>&1 || true
+  systemctl start omamobile-health.service >/dev/null 2>&1 || true
+  echo "==> fleet health: 'omamobile-health show'; user config: 'omamobile-user status'"
+}
+
+post_upgrade() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl try-restart omamobile-health.timer omamobile-health-updates.timer >/dev/null 2>&1 || true
+}
+
+pre_remove() {
+  systemctl stop omamobile-health.timer omamobile-health-updates.timer >/dev/null 2>&1 || true
+}
