@@ -8,8 +8,10 @@ applies the root-owned part. Layers (a later one wins; <path>.omamobile-delete i
   common/   ->   profiles/<profile>/   ->   phones/<phone>/
   <layer>/<path>            a file under $HOME (applied by omamobile-user, as the user)
   <layer>/@system/<path>    a root-owned file under / (applied here, only on the allowlist below)
-  profiles/<p>/profile.toml credentials the profile wants off the phone (absent = [globs under $HOME])
-                            and whether the host puts vaulted ones back (restore = true)
+  profiles/<p>/profile.toml credentials the profile wants off the phone (absent = [globs under $HOME]), the
+                            ones it keeps (keep = [...]; token = the per-phone fine-grained GitHub token's
+                            git credential-store file, always kept, its expiry in <token>.expires), and
+                            whether the host puts vaulted ones back (restore = true)
   settings/                 omamobile-set's values (never touched here or by omamobile-user)
 
   omamobile-profile list | status | check [NAME]          (status/check: JSON, exit 0 = the phone matches)
@@ -393,7 +395,7 @@ def sha256_file(p):
 
 def credential_files(spec, home):
     cr = spec.get("credentials") or {}
-    keep = list(cr.get("keep", [])) + DEFAULT_KEEP
+    keep = list(cr.get("keep", [])) + DEFAULT_KEEP + ([cr["token"], cr["token"] + ".expires"] if cr.get("token") else [])
     out = {}
     for pat in cr.get("absent", []):
         if pat.startswith("/") or ".." in pat.split("/"):
@@ -407,6 +409,31 @@ def credential_files(spec, home):
                 if os.path.isfile(f) and not os.path.islink(f):
                     out[rel] = sha256_file(f)
     return [{"rel": r, "sha256": s} for r, s in sorted(out.items())]
+
+
+def token_status(spec, home):
+    """The per-phone fine-grained GitHub token (credentials.token, a git credential-store file) and its expiry
+    (<token>.expires, YYYY-MM-DD, written when it is installed). Never prints the token."""
+    rel = (spec.get("credentials") or {}).get("token")
+    if not rel:
+        return {}
+    p = os.path.join(home, rel)
+    st = {"path": rel, "present": os.path.isfile(p)}
+    if st["present"]:
+        try:
+            data = open(p).read()
+        except OSError:
+            data = ""
+        st["fine_grained"] = "github_pat_" in data
+        st["classic"] = "ghp_" in data
+        st["mode_ok"] = (os.stat(p).st_mode & 0o077) == 0
+        try:
+            exp = open(p + ".expires").read().strip()
+            st["expires"] = exp
+            st["days_left"] = (datetime.strptime(exp, "%Y-%m-%d").date() - datetime.now().date()).days
+        except (OSError, ValueError):
+            st["expires"] = None
+    return st
 
 
 def cmd_remove_credentials(a, name):
@@ -437,6 +464,8 @@ def check_report(a, name=None):
         return rep
     rows, refused = system_plan(repo, name, phone) if os.path.isdir(repo) else ([], [])
     creds = credential_files(profile_toml(repo, name), home_of(a)) if os.path.isdir(repo) else []
+    tok = token_status(profile_toml(repo, name), home_of(a)) if os.path.isdir(repo) else {}
+    rep["github_token"] = tok
     pending = [r for r in rows if r["action"] != "keep"]
     rep.update(system_pending=[{"path": r["path"], "action": r["action"]} for r in pending], refused=refused,
                credentials_present=[c["rel"] for c in creds], armed=load_json(os.path.join(STATE, "armed.json")))
@@ -449,6 +478,8 @@ def check_report(a, name=None):
         problems.append("refused paths in the repo")
     if creds:
         problems.append(f"{len(creds)} credential file(s) the profile wants absent")
+    if tok.get("classic"):
+        problems.append("a classic GitHub token (ghp_) in the per-phone credential file: use a fine-grained one")
     if name == "carry" and rep["dev_unlock"]:
         problems.append("carry with /etc/omamobile/dev-unlock present")
     rep.update(ok=not problems, problems=problems)
