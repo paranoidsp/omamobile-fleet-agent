@@ -9,7 +9,9 @@ and keep its owner's config in sync, from anywhere on the tailnet, with nothing 
   zone, memory/disk, IPv4 per interface, Tailscale state and MagicDNS name, Wi-Fi/LTE link, our package
   versions, repository channel, pending updates (`omamobile-health-updates.timer`, `checkupdates` every 6 h,
   never installs), newest snapshot, and the user-config sync status. `omamobile-health print` collects on demand.
-- **`omamobile-user`**: applies a person's private config repo (`home/`, `hosts/<hostname>/home/`) to `$HOME`.
+- **`omamobile-user`**: applies a person's private config repo to `$HOME`: `common/` for every phone plus
+  `phones/<phone>/`, an overlay that wins over `common/` (picked by `--phone`, else the hostname, else the hostname
+  without `-omamobile`); an empty `<path>.omamobile-delete` in an overlay removes `common/<path>` for that phone.
   It never overwrites a file edited on the phone: an edited file is kept and reported as a conflict; an untouched
   one follows the repo (old copy backed up). `capture` produces a tar of the files listed in the repo's
   `manifest.txt`, minus `exclude.txt`, anything that looks like a secret, binaries, and files over 512 KiB.

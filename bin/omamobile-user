@@ -3,20 +3,24 @@
 """omamobile-user: keep a person's own config files (dotfiles, app settings) in a private git repo and
 apply them to this phone's $HOME without ever clobbering a change made on the phone.
 
-  omamobile-user apply [--dry-run] [--adopt] [--repo DIR] [--host NAME]
+  omamobile-user apply [--dry-run] [--adopt] [--repo DIR] [--phone NAME] [--host NAME]
   omamobile-user capture [--manifest FILE] [--exclude FILE] [--manifest-b64 S] [--exclude-b64 S] > config.tar
   omamobile-user status
 
 Repo layout (default ~/.local/share/omamobile-user/repo, a mirror the fleet host updates):
-  home/                    files as they sit under $HOME (symlinks kept as symlinks)
-  hosts/<hostname>/home/   per-phone overrides, win over home/
+  common/                  files as they sit under $HOME, for every phone (symlinks kept as symlinks)
+  phones/<phone>/          this phone's overlay: a file here wins over common/; an empty file
+                           <path>.omamobile-delete (a whiteout) means "common/<path> is not for this phone"
   manifest.txt             what 'capture' collects (paths relative to $HOME, one per line)
   exclude.txt              fnmatch patterns never captured (secrets, app state, files a package manages)
+<phone> is --phone, else $OMAMOBILE_USER_PHONE, else the first of phones/<hostname>, phones/<hostname without
+"-omamobile"> that exists (op7t-omamobile -> phones/op7t). The older layout (home/ + hosts/<hostname>/home/) is
+still read.
 
 apply, per file: missing on the phone -> create; equal -> nothing; phone copy unchanged since the last apply ->
 update (old copy backed up under ~/.local/state/omamobile-user/backup/<time>/); phone copy edited since -> keep
 the phone's copy, put the repo's next to the state as conflicts/<path>, and report it. Files dropped from the
-repo are left alone. --adopt (first apply on a phone): a file never applied before takes the repo's copy (backed
+repo are left alone; a whiteout removes a file only if it was applied by us and is unchanged (backed up first). --adopt (first apply on a phone): a file never applied before takes the repo's copy (backed
 up first) instead of counting as a conflict. capture never includes a file that looks like it holds a secret (tokens, private keys,
 password=...), files over 512 KiB, or anything matching exclude.txt; it reports what it skipped on stderr.
 Stdlib only.
@@ -44,6 +48,7 @@ SECRET_RE = re.compile(
     rb"|tskey-[A-Za-z0-9-]{10,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}"
     rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----|\"(access|refresh|id)_token\"\s*:|oauth_token\s*:"
     rb"|(?im:(?:^|[\s\"'{,;])(password|passwd|secret|api[_-]?key|auth[_-]?token)[\"']?\s*[=:]\s*[\"']?[A-Za-z0-9+/_.-]{8,}))")
+WHITEOUT = ".omamobile-delete"
 ALWAYS_EXCLUDE = ["*.sqlite*", "*.db", "*/Cache/*", "*/cache/*", "*.lock", "*.log", "*/.git/*", "*.pyc",
                   "*credential*", "*token*", "*secret*", "*/gh/hosts.yml", "*.pem", "*.key", "*id_rsa*", "*id_ed25519*"]
 
@@ -121,21 +126,62 @@ def repo_commit(repo):
         return None
 
 
+def pick_phone(repo, phone=None, host=None):
+    host = host or socket.gethostname()
+    cands = [phone] if phone else ([os.environ["OMAMOBILE_USER_PHONE"]] if os.environ.get("OMAMOBILE_USER_PHONE") else
+                                   [host, host[:-len("-omamobile")] if host.endswith("-omamobile") else None])
+    for c in [c for c in cands if c]:
+        if os.path.isdir(os.path.join(repo, "phones", c)):
+            return c, os.path.join(repo, "phones", c)
+        if os.path.isdir(os.path.join(repo, "hosts", c, "home")):
+            return c, os.path.join(repo, "hosts", c, "home")
+    return (phone or None), None
+
+
+def layers(repo, phone=None, host=None):
+    """-> (desired {rel: src}, whiteouts {rel}, phone name, overlay dir). Overlay wins; whiteouts drop common files."""
+    common = os.path.join(repo, "common")
+    if not os.path.isdir(common):
+        common = os.path.join(repo, "home")
+    desired = walk(common)
+    name, overlay = pick_phone(repo, phone, host)
+    whiteouts = set()
+    for rel, src in walk(overlay).items() if overlay else []:
+        if rel.endswith(WHITEOUT):
+            whiteouts.add(rel[:-len(WHITEOUT)])
+        else:
+            desired[rel] = src
+    for rel in whiteouts:
+        desired.pop(rel, None)
+    return desired, whiteouts, name, overlay
+
+
 def cmd_apply(args):
     repo = args.get("repo") or DEFAULT_REPO
     host = args.get("host") or socket.gethostname()
     dry = args.get("dry_run", False)
     adopt = args.get("adopt", False)
-    if not os.path.isdir(os.path.join(repo, "home")):
+    if not (os.path.isdir(os.path.join(repo, "common")) or os.path.isdir(os.path.join(repo, "home"))):
         print(f"omamobile-user: no repo at {repo} (nothing to apply)", file=sys.stderr)
         return 0
-    desired = walk(os.path.join(repo, "home"))
-    desired.update(walk(os.path.join(repo, "hosts", host, "home")))
+    desired, whiteouts, phone, _ = layers(repo, args.get("phone"), host)
     applied_path = os.path.join(STATE, "applied.json")
     applied = load_json(applied_path, {})
     ts = time.strftime("%Y%m%dT%H%M%S")
-    res = {"created": [], "updated": [], "unchanged": 0, "conflicts": [], "errors": []}
+    res = {"created": [], "updated": [], "removed": [], "unchanged": 0, "conflicts": [], "errors": []}
     new_applied = dict(applied)
+    # whiteouts: remove a file we applied earlier, only if the phone copy is still what we put there
+    for rel in sorted(whiteouts):
+        dst = os.path.join(HOME, rel)
+        try:
+            if rel in applied and os.path.lexists(dst) and not os.path.isdir(dst) and digest(dst) == applied[rel]:
+                res["removed"].append(rel)
+                if not dry:
+                    place(dst, os.path.join(STATE, "backup", ts, rel))
+                    os.unlink(dst)
+            new_applied.pop(rel, None)
+        except OSError as e:
+            res["errors"].append(f"{rel}: {e}")
     for rel, src in sorted(desired.items()):
         dst = os.path.join(HOME, rel)
         try:
@@ -164,14 +210,15 @@ def cmd_apply(args):
             new_applied[rel] = want
         except OSError as e:
             res["errors"].append(f"{rel}: {e}")
-    status = {"repo": repo, "repo_commit": repo_commit(repo), "host": host, "at": now_iso(), "dry_run": dry,
-              "created": len(res["created"]), "updated": len(res["updated"]), "unchanged": res["unchanged"],
+    status = {"repo": repo, "repo_commit": repo_commit(repo), "host": host, "phone": phone, "at": now_iso(), "dry_run": dry,
+              "created": len(res["created"]), "updated": len(res["updated"]), "removed": len(res["removed"]),
+              "unchanged": res["unchanged"],
               "conflicts": res["conflicts"], "errors": res["errors"]}
     if not dry:
         save_json(applied_path, new_applied)
         save_json(os.path.join(STATE, "status.json"), status)
     if args.get("verbose", True):
-        for k in ("created", "updated"):
+        for k in ("created", "updated", "removed"):
             for rel in res[k]:
                 print(f"{'would ' if dry else ''}{k[:-1]:7} {rel}")
         for rel in res["conflicts"]:
@@ -249,7 +296,7 @@ def parse(argv):
             a["adopt"] = True
         elif x in ("--quiet", "-q"):
             a["verbose"] = False
-        elif x in ("--repo", "--host", "--manifest", "--exclude", "--manifest-b64", "--exclude-b64"):
+        elif x in ("--repo", "--host", "--phone", "--manifest", "--exclude", "--manifest-b64", "--exclude-b64"):
             a[x[2:].replace("-", "_")] = next(it)
         else:
             raise SystemExit(f"omamobile-user: unknown argument {x}\n\n{__doc__.strip()}")
