@@ -42,3 +42,16 @@ if command -v systemd-analyze >/dev/null; then
 fi
 python3 -I test/offline.py "$r"
 python3 -I test/profile.py "$r"
+# updates: an offline checkupdates (rc 1, "Cannot fetch updates") keeps the last count and exits 0;
+# any other failure still fails the unit (regression health-updates-offline-fail, 2026-12-21)
+hu=$tmp/hu; mkdir -p "$hu/bin" "$hu/root/var/cache/omamobile-health"
+echo '{"checked_at": "x", "count": 3, "items": ["a", "b", "c"]}' > "$hu/root/var/cache/omamobile-health/updates.json"
+printf '#!/bin/sh\necho "==> ERROR: Cannot fetch updates" >&2\nexit 1\n' > "$hu/bin/checkupdates"; chmod +x "$hu/bin/checkupdates"
+PATH=$hu/bin:$PATH OMAMOBILE_HEALTH_ROOT=$hu/root python3 bin/omamobile-health updates 2>/dev/null || fail "updates: offline is not a failure"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["count"] == 3 and "fetch_error" in d, d' "$hu/root/var/cache/omamobile-health/updates.json" || fail "updates: offline keeps the last count and says why"
+printf '#!/bin/sh\necho "error: something else" >&2\nexit 1\n' > "$hu/bin/checkupdates"
+PATH=$hu/bin:$PATH OMAMOBILE_HEALTH_ROOT=$hu/root python3 bin/omamobile-health updates 2>/dev/null && fail "updates: other checkupdates errors still fail"
+printf '#!/bin/sh\necho "foo 1-1 -> 1-2"\nexit 0\n' > "$hu/bin/checkupdates"
+PATH=$hu/bin:$PATH OMAMOBILE_HEALTH_ROOT=$hu/root python3 bin/omamobile-health updates 2>/dev/null || fail "updates: a good check"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["count"] == 1 and "fetch_error" not in d, d' "$hu/root/var/cache/omamobile-health/updates.json" || fail "updates: a good check clears the error"
+pass "updates: offline keeps the last count (exit 0), other errors fail, a good check clears the error"

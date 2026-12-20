@@ -313,12 +313,25 @@ def updates():
         except (OSError, subprocess.TimeoutExpired) as e:
             print(f"omamobile-health: checkupdates: {e}", file=sys.stderr)
             return 1
+        if r.returncode == 1 and "Cannot fetch updates" in r.stderr:
+            # no network or no mirror (an offline phone: no SIM, Wi-Fi off) is a state, not a failure: keep the
+            # last count, note when and why this check could not run (2026-12-21: the OP7's unit failed every 6 h)
+            prev = {}
+            try:
+                with open(CACHE_DIR + "/updates.json") as f:
+                    prev = json.load(f)
+            except (OSError, ValueError):
+                pass
+            prev.update({"fetch_failed_at": now_iso(), "fetch_error": "cannot fetch updates (offline or mirror unreachable)"})
+            write_atomic(CACHE_DIR + "/updates.json", prev)
+            print("omamobile-health: checkupdates could not fetch the sync databases (offline?): kept the last count", file=sys.stderr)
+            return 0
         if r.returncode not in (0, 2):  # 2 = nothing to update
             print(f"omamobile-health: checkupdates rc={r.returncode}: {r.stderr.strip()[:200]}", file=sys.stderr)
             return 1
         out = r.stdout
     items = [l.strip() for l in out.splitlines() if l.strip()]
-    write_atomic(CACHE_DIR + "/updates.json", {"checked_at": now_iso(), "count": len(items), "items": items[:200]})
+    write_atomic(CACHE_DIR + "/updates.json", {"checked_at": now_iso(), "count": len(items), "items": items[:200]})  # a success drops any fetch_error
     return 0
 
 
