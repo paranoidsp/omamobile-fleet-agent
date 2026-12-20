@@ -198,6 +198,23 @@ with tempfile.TemporaryDirectory() as t:
     env2 = dict(env, OMAMOBILE_PROFILE_AUTH=os.path.join(t, "fakeauth"), PATH="/usr/bin:/bin")
     r = subprocess.run([sys.executable, PROFILE, "switch", "lab", "--repo", repo, "--phone", "phone1", "--home", home], env=env2, capture_output=True, text=True)
     ok(ex(fr, "/etc/omamobile/dev-unlock") and "root-apply lab" in open(log).read(), "switch runs the root part through the auth wrapper")
+    try:
+        rep = json.loads(r.stdout)
+        one = rep.get("profile") == "lab" and "problems" in rep
+    except ValueError:
+        one = False
+    ok(one, "switch prints exactly one JSON document on stdout, the final report (the Settings app parses it)")
+    # a fake omamobile-set whose reapply fails: the report says so and the exit is 1
+    bind = os.path.join(t, "bin"); os.makedirs(bind, exist_ok=True)
+    w(bind, "omamobile-set", '#!/bin/sh\necho \'{"applied": [], "failed": ["power.auto_sleep"]}\'\n')
+    os.chmod(os.path.join(bind, "omamobile-set"), 0o755)
+    env3 = dict(env2, PATH=bind + ":/usr/bin:/bin")
+    r = subprocess.run([sys.executable, PROFILE, "switch", "lab", "--repo", repo, "--phone", "phone1", "--home", home], env=env3, capture_output=True, text=True)
+    try:
+        rep = json.loads(r.stdout)
+    except ValueError:
+        rep = {}
+    ok(r.returncode == 1 and any("settings not reapplied" in p for p in rep.get("problems", [])), "a failed settings reapply fails the switch")
     src = open(PROFILE).read()
     ok('if cur == "carry" or opens_unlock:' in src and '"pkexec"' in src, "leaving carry or opening the test unlock asks for the owner's password (pkexec)")
 

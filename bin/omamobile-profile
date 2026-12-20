@@ -504,16 +504,29 @@ def cmd_switch(a, name):
         auth = ["sudo", "-n", "/usr/bin/python3"]
     if os.environ.get("OMAMOBILE_PROFILE_AUTH"):
         auth = os.environ["OMAMOBILE_PROFILE_AUTH"].split() + [sys.executable]
-    r = subprocess.run(auth + root_args)
+    # stdout carries one JSON document, the final report (the Settings app parses it); the steps' own output goes
+    # to stderr
+    r = subprocess.run(auth + root_args, stdout=sys.stderr)
     if r.returncode != 0:
         die(f"root part failed (rc {r.returncode}); nothing else changed", 1)
     user = shutil.which("omamobile-user")
     if user:
-        subprocess.run([user, "apply", "--force-whiteouts", "--repo", repo])
+        subprocess.run([user, "apply", "--force-whiteouts", "--repo", repo], stdout=sys.stderr)
     oset = shutil.which("omamobile-set")
+    settings = None
     if oset:
-        subprocess.run([oset, "reapply", "--actor", "profile", "--reason", f"switch to {name}"])
+        o = subprocess.run([oset, "reapply", "--actor", "profile", "--reason", f"switch to {name}"],
+                           stdout=subprocess.PIPE, text=True)
+        try:
+            settings = json.loads(o.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            settings = {"failed": ["?"], "error": (o.stdout.strip() or f"rc {o.returncode}")[-200:]}
     rep = check_report(a, name)
+    if settings is not None:
+        rep["settings"] = settings
+        if settings.get("failed"):
+            rep["problems"].append("settings not reapplied: " + ", ".join(map(str, settings["failed"])))
+            rep["ok"] = False
     print(json.dumps(rep, indent=1))
     return 0 if rep["ok"] else 1
 
