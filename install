@@ -11,6 +11,7 @@ install -Dm755 bin/omamobile-health "$destination/usr/bin/omamobile-health"
 install -Dm755 bin/omamobile-user "$destination/usr/bin/omamobile-user"
 install -Dm755 bin/omamobile-profile "$destination/usr/bin/omamobile-profile"
 install -Dm755 bin/omamobile-lost "$destination/usr/bin/omamobile-lost"
+install -Dm644 vendor/polkit/org.omamobile.profile.policy "$destination/usr/share/polkit-1/actions/org.omamobile.profile.policy"
 install -Dm644 version "$destination/usr/share/omamobile-fleet-agent/version"
 for u in omamobile-health.service omamobile-health.timer omamobile-health-updates.service omamobile-health-updates.timer; do
   install -Dm644 "vendor/systemd/system/$u" "$destination/usr/lib/systemd/system/$u"

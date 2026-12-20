@@ -486,6 +486,20 @@ def check_report(a, name=None):
     return rep
 
 
+INSTALLED = "/usr/bin/omamobile-profile"   # the packaged copy; polkit action org.omamobile.profile.switch names it
+
+
+def root_command(needs_password, me, tail, installed):
+    """The command for the root part of a switch. With the password: pkexec of the packaged script itself, so polkit
+    matches org.omamobile.profile.switch (exec.path) and the prompt reads "Switch this phone to another settings
+    profile" instead of "Authorize running /usr/bin/python3 ..."; pkexec's 126/127 still mean "not confirmed". The
+    owner's own password always (auth_admin + the admin-self rule), never sudo -n. Without the package installed,
+    the generic python3 prompt."""
+    if needs_password:
+        return ["pkexec", INSTALLED] + tail if installed else ["pkexec", "/usr/bin/python3", me] + tail
+    return ["sudo", "-n", "/usr/bin/python3", me] + tail
+
+
 def cmd_switch(a, name):
     """On the phone itself. The root part needs the owner's password whenever the switch could open the test unlock."""
     cur = current().get("name")
@@ -495,18 +509,15 @@ def cmd_switch(a, name):
     desired, _ = system_layers(repo, name, phone_of(a, repo))
     opens_unlock = "/etc/omamobile/dev-unlock" in desired
     me = PREFIX + BIN_REL if os.path.isfile(PREFIX + BIN_REL) else os.path.abspath(sys.argv[0])
-    root_args = [me, "root-apply", name, "--user", pwd.getpwuid(os.getuid()).pw_name, "--repo", repo]
+    tail = ["root-apply", name, "--user", pwd.getpwuid(os.getuid()).pw_name, "--repo", repo]
     if a.get("phone"):
-        root_args += ["--phone", a["phone"]]
-    if cur == "carry" or opens_unlock:
-        auth = ["pkexec", "/usr/bin/python3"]   # always asks the owner's password (polkit admin rule), never sudo -n
-    else:
-        auth = ["sudo", "-n", "/usr/bin/python3"]
+        tail += ["--phone", a["phone"]]
+    cmd = root_command(cur == "carry" or opens_unlock, me, tail, os.path.isfile(INSTALLED))
     if os.environ.get("OMAMOBILE_PROFILE_AUTH"):
-        auth = os.environ["OMAMOBILE_PROFILE_AUTH"].split() + [sys.executable]
+        cmd = os.environ["OMAMOBILE_PROFILE_AUTH"].split() + [sys.executable, me] + tail
     # stdout carries one JSON document, the final report (the Settings app parses it); the steps' own output goes
     # to stderr
-    r = subprocess.run(auth + root_args, stdout=sys.stderr)
+    r = subprocess.run(cmd, stdout=sys.stderr)
     if r.returncode != 0:
         die(f"root part failed (rc {r.returncode}); nothing else changed", 1)
     user = shutil.which("omamobile-user")

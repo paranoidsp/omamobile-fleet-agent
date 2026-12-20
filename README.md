@@ -34,7 +34,7 @@ logind drop-ins) by `omamobile-profile root-apply`, which records an undo first 
 by itself unless the caller disarms it (so an sshd or sudoers change cannot lock the fleet host out).
 `profiles/<p>/profile.toml` lists credentials the profile wants off the phone; the fleet host copies them off and
 verifies them before the phone removes exactly those files. `omamobile-profile switch <p>` on the phone asks for
-the owner's password (pkexec) when it leaves `carry` or turns the test unlock on. Values from `omamobile-set`
+the owner's password (pkexec, polkit action `org.omamobile.profile.switch`: "Switch this phone to another settings profile") when it leaves `carry` or turns the test unlock on. Values from `omamobile-set`
 live in the repo's `settings/` tree, which neither tool touches; a switch runs `omamobile-set reapply`.
 
 ## omamobile-lost

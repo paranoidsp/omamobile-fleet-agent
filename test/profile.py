@@ -215,8 +215,28 @@ with tempfile.TemporaryDirectory() as t:
     except ValueError:
         rep = {}
     ok(r.returncode == 1 and any("settings not reapplied" in p for p in rep.get("problems", [])), "a failed settings reapply fails the switch")
+    pm = module(PROFILE, "omamobile_profile_rc")
+    tail = ["root-apply", "lab", "--user", "u", "--repo", "/r"]
+    ok(pm.root_command(True, "/var/lib/x", tail, True) == ["pkexec", "/usr/bin/omamobile-profile"] + tail,
+       "with the password: pkexec runs the packaged script itself (polkit action org.omamobile.profile.switch)")
+    ok(pm.root_command(True, "/var/lib/x", tail, False)[:2] == ["pkexec", "/usr/bin/python3"],
+       "without the package: pkexec python3 (generic prompt), still the password")
+    ok(pm.root_command(False, "/var/lib/x", tail, True)[:2] == ["sudo", "-n"], "no password needed: sudo -n")
     src = open(PROFILE).read()
-    ok('if cur == "carry" or opens_unlock:' in src and '"pkexec"' in src, "leaving carry or opening the test unlock asks for the owner's password (pkexec)")
+    ok("root_command(cur == \"carry\" or opens_unlock" in src, "leaving carry or opening the test unlock asks for the owner's password (pkexec)")
+    pol = os.path.join(ROOT, "usr/share/polkit-1/actions/org.omamobile.profile.policy")
+    import xml.etree.ElementTree as ET
+    try:
+        act = ET.parse(pol).getroot().find("action")
+        good = (act.get("id") == "org.omamobile.profile.switch"
+                and act.find("message").text == "Switch this phone to another settings profile"
+                and act.find("defaults/allow_active").text == "auth_admin"
+                and any(n.get("key") == "org.freedesktop.policykit.exec.path" and n.text == pm.INSTALLED
+                        for n in act.findall("annotate"))
+                and len(ET.parse(pol).getroot().findall("action")) == 1)
+    except (OSError, ET.ParseError, AttributeError):
+        good = False
+    ok(good, "polkit action installed: one action, exec.path = the packaged omamobile-profile, auth_admin (no _keep)")
 
     # omamobile-lost
     lost = module(LOST, "omamobile_lost_t")
