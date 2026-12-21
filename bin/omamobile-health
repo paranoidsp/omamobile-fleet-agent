@@ -207,6 +207,18 @@ def c_network():
             "tailscaled_enabled": (run(["systemctl", "is-enabled", "tailscaled"]) or "").strip() or None}
 
 
+def c_telephony():
+    """The 7T's call/SMS outcome log (omamobile-device-hotdogb's omamobile-tel-log, M2.8 #4): counts per kind/result
+    for 24 h and 7 d, the last 5 failures (no numbers or text are ever logged), the last boot's data timing."""
+    out = run(["/usr/bin/omamobile-tel-log", "summary", "--json"], timeout=20)
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {"error": "bad omamobile-tel-log json"}
+
+
 def c_packages():
     q = run(["pacman", "-Q"])
     pk = {}
@@ -283,7 +295,7 @@ def c_boot():
 
 COLLECTORS = {"system": c_system, "boot": c_boot, "systemd": c_systemd, "gpu": c_gpu, "crash": c_crash, "battery": c_battery,
               "thermal": c_thermal, "resources": c_resources, "network": c_network, "packages": c_packages,
-              "snapshots": c_snapshots, "user_config": c_user_config}
+              "snapshots": c_snapshots, "user_config": c_user_config, "telephony": c_telephony}
 
 
 def collect():
