@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT
+# On every push and pull request: the offline tests (test/all, with shellcheck) and makepkg with check() in
+# an Arch Linux container (arch=any: an x86_64 build gives the phone's files). The signed package is built and
+# published off CI by the [omamobile-sm8150] publisher (paranoidsp/omamobile-sm8150-repo); this run is the
+# evidence its stable gate reads (tools/release/promote in mobile-os).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - name: Packages
+        run: pacman -Syu --noconfirm --needed base-devel git python shellcheck systemd
+      - uses: actions/checkout@v5
+      - name: A build user
+        run: |
+          useradd -m ci
+          chown -R ci: "$GITHUB_WORKSPACE"
+      - name: test/all
+        run: runuser -u ci -- test/all
+      - name: makepkg (with check)
+        run: |
+          runuser -u ci -- mkdir -p out
+          runuser -u ci -- env PACKAGER="omamobile-sm8150 CI <ci@invalid>" PKGDEST="$PWD/out" PKGEXT=.pkg.tar.zst makepkg -f --nodeps --noconfirm
+          cd out && sha256sum -- *.pkg.tar.zst
