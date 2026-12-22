@@ -1,0 +1,40 @@
+# Changelog: phone health and user settings sync
+
+What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
+final `-1`). Features raise the middle number, fixes the last.
+
+## 0.4.5 (2026-12-21)
+
+- The health report covers calls, texts and how long mobile data took to come up.
+
+## 0.4.4 (2026-12-21)
+
+- Checking for updates while offline no longer counts as an error.
+
+## 0.4.3 (2026-12-20)
+
+- Switching profiles asks for the password with a clear question.
+
+## 0.4.2 (2026-12-20)
+
+- Settings is told when a profile switch did not fully apply.
+
+## 0.4.1 (2026-12-20)
+
+- Settings can switch profiles. A lost phone can show a message sent to it.
+
+## 0.4.0 (2026-12-20)
+
+- Profiles: one set of settings for the lab and one for carrying the phone. A lost phone can be located, rung and locked.
+
+## 0.3.0 (2026-12-19)
+
+- The health report covers how long the phone takes to start and whether sound came up.
+
+## 0.2.0 (2026-12-19)
+
+- Personal settings can differ per phone.
+
+## 0.1.0 (2026-12-19)
+
+- Reports the phone's health to the computer that looks after it, and keeps personal settings in sync.
