@@ -10,9 +10,9 @@ pass() { printf 'ok - %s\n' "$1"; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 { bash -n install && bash -n test/all; } || fail "shell parses"
-python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-health bin/omamobile-user bin/omamobile-profile bin/omamobile-lost test/offline.py test/profile.py \
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-health bin/omamobile-user bin/omamobile-profile bin/omamobile-lost test/offline.py test/profile.py test/ring.py \
   || fail "python parses"
-for f in bin/* install test/all test/offline.py test/profile.py PKGBUILD omamobile-fleet-agent.install vendor/systemd/system/*; do
+for f in bin/* install test/all test/offline.py test/profile.py test/ring.py PKGBUILD omamobile-fleet-agent.install vendor/systemd/system/*; do
   grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
 done
 pass "parse + SPDX"
@@ -42,6 +42,7 @@ if command -v systemd-analyze >/dev/null; then
 fi
 python3 -I test/offline.py "$r"
 python3 -I test/profile.py "$r"
+python3 -I test/ring.py
 # updates: an offline checkupdates (rc 1, "Cannot fetch updates") keeps the last count and exits 0;
 # any other failure still fails the unit (regression health-updates-offline-fail, 2026-12-21)
 hu=$tmp/hu; mkdir -p "$hu/bin" "$hu/root/var/cache/omamobile-health"

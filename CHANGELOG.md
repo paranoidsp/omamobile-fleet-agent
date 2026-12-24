@@ -3,6 +3,12 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.6 (2026-12-24)
+
+- Ringing a lost phone is loud whatever the alert slider, Do not disturb and the volumes say, and it comes from the
+  phone's own speaker even with earphones connected. The buttons on the lock screen, a Stop button on the notification
+  and the volume keys end it.
+
 ## 0.4.5 (2026-12-21)
 
 - The health report covers calls, texts and how long mobile data took to come up.

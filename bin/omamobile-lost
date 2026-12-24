@@ -7,7 +7,10 @@
                                              back off), serving cell (MCC/MNC/LAC/cell id), visible Wi-Fi
                                              (SSID/BSSID/signal), connection, battery. Nothing leaves the phone
                                              except to the caller: no online geolocation lookup.
-  omamobile-lost ring [--seconds N] [--sound FILE] [--volume 0-1]   loud sound + vibration, even when muted; screen woken.
+  omamobile-lost ring [--seconds N] [--sound FILE] [--volume 0-1]   loud sound + vibration, whatever the alert slider,
+                                             Do not disturb and the volumes say, and from the phone's own speaker even
+                                             with earphones connected; screen woken. A button on the phone ends it,
+                                             on the lock screen too, and so does a volume key.
                                              Runs as a transient user unit (omamobile-lost-ring) so it outlives
                                              the SSH session; restores volume and mute afterwards.
   omamobile-lost stop                        stop a ring early
@@ -41,6 +44,7 @@ SOUNDS = ["/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga",
           "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
           "/usr/share/sounds/freedesktop/stereo/bell.oga"]
 UNIT = "omamobile-lost-ring"
+CARD = "Find my phone"
 # Root fallback when the user cannot open the haptics device: rumble DEVICE for SECONDS.
 RUMBLE_HELPER = r"""
 import fcntl, struct, sys, time
@@ -215,10 +219,86 @@ def cmd_locate(a):
 
 # ---------- ring ----------
 
-def sink_state():
-    rc, out, _ = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+def pick_speaker(objs):
+    """The phone's own loudspeaker in pw-dump's list -> (node id, node name), or None. Not the default output: that may be
+    earphones, and a sound without a target goes through the Media volume, which may be at 0."""
+    best = None
+    for o in objs:
+        p = ((o.get("info") or {}).get("props") or {}) if o.get("type") == "PipeWire:Interface:Node" else {}
+        name = p.get("node.name", "")
+        if p.get("media.class") != "Audio/Sink" or not name.startswith("alsa_output.platform-"):
+            continue
+        rank = (bool(re.search("speaker", name, re.I)), not re.search("earpiece|headphone|headset|hdmi", name, re.I))
+        if best is None or rank > best[0]:
+            best = (rank, o["id"], name)
+    return best[1:] if best else None
+
+
+def speaker():
+    rc, out, _ = run(["pw-dump"])
+    try:
+        return pick_speaker(json.loads(out)) if rc == 0 else None
+    except ValueError:
+        return None
+
+
+def sink_state(sink="@DEFAULT_AUDIO_SINK@"):
+    rc, out, _ = run(["wpctl", "get-volume", str(sink)])
     m = re.search(r"Volume:\s*([0-9.]+)", out)
     return {"volume": m.group(1) if m else None, "muted": "MUTED" in out}
+
+
+# The lock screen's buttons and the volume keys. While an alarm rings, `mobile-os` (omamobile-settings) keeps
+# omamobile-alarm.json in the runtime folder: the lock shows its buttons from it, and `mobile-os alarm answer` leaves
+# the answer in a file that only this process reads. Same files, same meaning here, so that any lock that can end an
+# alarm can end this as well. Either button ends it.
+def ring_file():
+    return os.path.join(RT, "omamobile-alarm.json")
+
+
+def answer_file():
+    return os.path.join(RT, "omamobile-alarm-answer.%d" % os.getpid())
+
+
+def ring_owner():
+    """The process whose ringing the file tells of, or None when nothing rings any more."""
+    try:
+        d = json.load(open(ring_file()))
+        os.kill(int(d["pid"]), 0)
+        return int(d["pid"]) if time.time() < d["until"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def say_ringing(since):
+    """Counts for 12 s, so that a ring that was killed is soon forgotten. An alarm that rings now keeps its own."""
+    if ring_owner() not in (None, os.getpid()):
+        return
+    tmp = ring_file() + ".%d" % os.getpid()
+    try:
+        with open(tmp, "w") as f:
+            json.dump({"pid": os.getpid(), "id": "find-my-phone", "label": "Find my phone", "at": since, "until": time.time() + 12}, f)
+        os.replace(tmp, ring_file())
+    except OSError as e:
+        print(f"no button on the lock screen: {e}", file=sys.stderr)
+
+
+def stop_saying():
+    for f in ([ring_file()] if ring_owner() in (None, os.getpid()) else []) + [answer_file()]:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def show_card():
+    # No app name: with Do not disturb on, Omarchy's shell shows a critical notification only from "notify-send" itself.
+    try:
+        return subprocess.Popen(["notify-send", "-u", "critical", "-w", "-t", "0", "-A", "stop=Stop", CARD,
+                                 "Ringing so that it can be found."], env=session_env(), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
 
 
 def haptics_fd():
@@ -252,39 +332,65 @@ def cmd_ring_run(a):
     secs = int(a.get("seconds", 30))
     vol = str(min(max(float(a.get("volume", 1.0)), 0.0), 1.0))  # tests at night use a low volume
     sound = a.get("sound") or next((s for s in SOUNDS if os.path.exists(s)), None)
-    before = sink_state()
+    since = datetime.now().strftime("%H:%M")
     stop = {"now": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
     signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    if os.path.exists(answer_file()):  # left by an alarm that had the same process number
+        os.remove(answer_file())
+    say_ringing(since)
     fd, hpath = haptics_fd()
     helper = None
     if fd is None and hpath:  # not in the input group: a root helper rumbles for the same time
         helper = subprocess.Popen(["sudo", "-n", "python3", "-c", RUMBLE_HELPER, hpath, str(secs)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    run(["omarchy-shell", "lock", "wake"])
-    run(["notify-send", "-u", "critical", "-a", "Find my phone", "This phone is ringing", "Started from the owner's fleet host."])
+    run(["omarchy-shell", "lock", "wake"], timeout=5)
     end = time.time() + secs
-    player = None
+    before = {}      # sink by name -> what it was before we touched it (its number changes when the sound server restarts)
+    player = card = None
+    card_at = beat_at = 0
     try:
-        while time.time() < end and not stop["now"]:
-            run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-            run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", vol])
-            if fd is not None:
-                try:
-                    rumble(fd)
-                except OSError:
-                    fd = None
-            if sound and (player is None or player.poll() is not None):
-                player = subprocess.Popen(["pw-play", "--volume", vol, sound], env=session_env(),
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(1.5)
+        while time.time() < end and not stop["now"] and not os.path.exists(answer_file()):
+            if time.time() >= beat_at:
+                beat_at = time.time() + 1.5
+                say_ringing(since)
+                own = speaker()  # looked up again each time: the sound server may come up, or restart, meanwhile
+                sink = str(own[0]) if own else "@DEFAULT_AUDIO_SINK@"
+                name = own[1] if own else sink
+                st = before.get(name) or sink_state(sink)
+                if st["volume"] is not None:
+                    before[name] = dict(st, sink=sink)
+                run(["wpctl", "set-mute", sink, "0"])
+                run(["wpctl", "set-volume", sink, vol])
+                if fd is not None:
+                    try:
+                        rumble(fd)
+                    except OSError:
+                        fd = None
+                if sound and (player is None or player.poll() is not None):
+                    # straight to the speaker, past the Media volume, and not at a volume remembered for pw-play
+                    to = ["--target", own[1]] if own else ["--media-role", "Alarm"]
+                    player = subprocess.Popen(["pw-play", *to, "-P", "{ state.restore-props = false }", "--volume", "1.0", sound],
+                                              env=session_env(), stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if card and card.poll() is not None:
+                if "stop" in (card.stdout.read() or "").split():
+                    break
+                card = None  # swiped away, or the shell restarted: it still rings, so the button comes back
+            if card is None and time.time() >= card_at:
+                card, card_at = show_card(), time.time() + 3
+            time.sleep(0.2)
     finally:
         for p in (player, helper):
             if p and p.poll() is None:
                 p.terminate()
-        if before["volume"] is not None:
-            run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", before["volume"]])
-        run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if before["muted"] else "0"])
+        for st in before.values():
+            run(["wpctl", "set-volume", st["sink"], st["volume"]])
+            run(["wpctl", "set-mute", st["sink"], "1" if st["muted"] else "0"])
+        stop_saying()
+        if card and card.poll() is None:
+            card.send_signal(signal.SIGINT)  # notify-send takes its notification down
+        run(["omarchy-shell", "notifications", "dismiss", CARD], timeout=5)
     return 0
 
 
@@ -298,7 +404,7 @@ def cmd_ring(a):
             "--seconds", str(int(a.get("seconds", 30))), "--volume", str(a.get("volume", "1.0"))] + \
         (["--sound", a["sound"]] if a.get("sound") else [])
     rc, out, err = run(args)
-    print(json.dumps({"ringing": rc == 0, "seconds": int(a.get("seconds", 30)), "unit": UNIT, "before": sink_state(),
+    print(json.dumps({"ringing": rc == 0, "seconds": int(a.get("seconds", 30)), "unit": UNIT, "before": sink_state((speaker() or ["@DEFAULT_AUDIO_SINK@"])[0]),
                       "error": err[:200] if rc else None}))
     return 0 if rc == 0 else 1
 
