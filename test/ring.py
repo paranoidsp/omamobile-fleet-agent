@@ -35,6 +35,22 @@ w("/conf/pipewire/pipewire.conf.d/10.conf", "context.objects = [ %s %s ]" % (SIN
 w("/conf/wireplumber/wireplumber.conf.d/05.conf", "wireplumber.profiles = { main = { " + ", ".join(k + " = disabled" for k in (
     "monitor.alsa", "monitor.alsa-midi", "monitor.bluez", "monitor.bluez-midi", "monitor.v4l2", "monitor.libcamera", "support.dbus",
     "support.reserve-device", "monitor.bluez.seat-monitoring", "support.portal-permissionstore")) + " } }")
+# the phone's volume roles: a stream that follows the default output goes through the Media volume
+w("/conf/wireplumber/wireplumber.conf.d/60.conf", """
+wireplumber.profiles = { main = { policy.linking.role-based.loopbacks = required } }
+wireplumber.settings = { node.stream.default-media-role = "Multimedia" }
+wireplumber.components = [
+  { type = virtual, provides = policy.linking.role-based.loopbacks, requires = [ role.media ] }
+  { name = libpipewire-module-loopback, type = pw-module-client, provides = role.media, requires = [ support.client-context ]
+    arguments = {
+      node.name = "role.media"
+      capture.props = { node.name = "role.media", media.class = Audio/Sink, audio.position = [ FL, FR ], policy.role-based.target = true
+        device.intended-roles = [ "Music", "Multimedia" ], policy.role-based.priority = 10
+        policy.role-based.action.same-priority = "mix", policy.role-based.action.lower-priority = "mix" }
+      playback.props = { node.name = "role.media.out", node.passive = true, media.role = "Loopback" }
+    } }
+]
+""")
 w("/bin/omarchy-shell", "#!/bin/sh\necho \"$@\" >>%s/shell\n" % t, 0o755)
 w("/bin/sudo", "#!/bin/sh\nexit 1\n", 0o755)
 # the card: stays until it is interrupted, or its button is pressed (the file press)
@@ -112,6 +128,17 @@ try:
     w("/press", "")
     ok(wait(lambda: p.poll() is not None, 5), "the card's button ends it")
     os.remove(t + "/press")
+    subprocess.run(["wpctl", "set-default", s])
+    wait(lambda: SPEAKER in out("wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"))
+    p = ring()
+    wait(heard_from)
+    seen = set()
+    for _ in range(25):
+        seen |= heard_from()
+        time.sleep(.1)
+    ok(seen == {SPEAKER}, "with the speaker as the default output too it passes the Media volume by (%s)" % ", ".join(sorted(map(str, seen))))
+    p.send_signal(signal.SIGTERM)
+    p.wait(5)
     alarm = {"pid": os.getpid(), "id": "a", "label": "Work", "at": "07:00", "until": time.time() + 60}
     w("/run/omamobile-alarm.json", json.dumps(alarm))
     p = ring()

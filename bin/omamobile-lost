@@ -368,9 +368,11 @@ def cmd_ring_run(a):
                     except OSError:
                         fd = None
                 if sound and (player is None or player.poll() is not None):
-                    # straight to the speaker, past the Media volume, and not at a volume remembered for pw-play
+                    # straight to the speaker, past the Media volume, and not at a volume remembered for pw-play.
+                    # dont-move: when the speaker is also the default output, WirePlumber otherwise forgets the target
+                    # (target.node -1, "follow the default") and moves the sound to the Media volume
                     to = ["--target", own[1]] if own else ["--media-role", "Alarm"]
-                    player = subprocess.Popen(["pw-play", *to, "-P", "{ state.restore-props = false }", "--volume", "1.0", sound],
+                    player = subprocess.Popen(["pw-play", *to, "-P", "{ state.restore-props = false, node.dont-move = true }", "--volume", "1.0", sound],
                                               env=session_env(), stdin=subprocess.DEVNULL,
                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if card and card.poll() is not None:
