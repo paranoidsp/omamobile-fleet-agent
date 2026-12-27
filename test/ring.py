@@ -53,6 +53,8 @@ wireplumber.components = [
 """)
 w("/bin/omarchy-shell", "#!/bin/sh\necho \"$@\" >>%s/shell\n" % t, 0o755)
 w("/bin/sudo", "#!/bin/sh\nexit 1\n", 0o755)
+w("/bin/gsettings", "#!/bin/sh\ncat %s/conf/feedbackd-profile\n" % t, 0o755)
+w("/conf/feedbackd-profile", "'full'\n")
 # the card: stays until it is interrupted, or its button is pressed (the file press)
 w("/bin/notify-send", "#!/bin/sh\necho \"$@\" >>%s/cards\ntrap 'exit 0' INT TERM\nwhile [ ! -e %s/press ]; do sleep .1; done\necho stop\n" % (t, t), 0o755)
 os.makedirs(t + "/run", 0o700, exist_ok=True)
@@ -145,6 +147,35 @@ try:
     wait(heard_from)
     p.send_signal(signal.SIGTERM)
     ok(wait(lambda: p.poll() is not None, 5) and json.load(open(t + "/run/omamobile-alarm.json")) == alarm, "an alarm that rings too keeps its buttons")
+    os.remove(t + "/run/omamobile-alarm.json")
+    for label, profile, dnd in (
+        ("silent mode", "'silent'\n", False),
+        ("vibrate mode", "'quiet'\n", False),
+        ("Do not disturb enabled (with silent slider)", "'silent'\n", True),
+    ):
+        w("/conf/feedbackd-profile", profile)
+        dnd_file = t + "/state/omarchy/toggles/do-not-disturb"
+        if dnd:
+            w("/state/omarchy/toggles/do-not-disturb", "1\n")
+        elif os.path.exists(dnd_file):
+            os.remove(dnd_file)
+        if os.path.exists(t + "/cards"):
+            os.remove(t + "/cards")
+        subprocess.run(["wpctl", "set-default", number("bluez_output.buds")])
+        subprocess.run(["wpctl", "set-volume", s, "0.00"])
+        subprocess.run(["wpctl", "set-mute", s, "1"])
+        p = ring()
+        heard = wait(lambda: heard_from() == {SPEAKER})
+        vol_ok = out("wpctl", "get-volume", s).strip() == "Volume: 0.40"
+        card_ok = wait(lambda: os.path.exists(t + "/cards"), 5) and (
+            "-u critical" in open(t + "/cards").read() and "-a" not in open(t + "/cards").read().split()
+        )
+        p.send_signal(signal.SIGTERM)
+        p.wait(5)
+        restored = out("wpctl", "get-volume", s).strip() == "Volume: 0.00 [MUTED]"
+        kept = open(t + "/conf/feedbackd-profile").read() == profile and (os.path.exists(dnd_file) == dnd)
+        ok(bool(heard and vol_ok and card_ok and restored and kept),
+           f"always rings in {label} (speaker, vol=0.40, critical card, state restored)")
 finally:
     for k in reversed(kids):
         k.poll() is None and k.terminate()
