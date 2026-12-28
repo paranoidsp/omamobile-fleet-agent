@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.9 (unreleased)
+
+- Each settings profile keeps its own home screen: pinned apps and pages are put away when a profile is left and come back with it.
+
 ## 0.4.8 (2026-12-28)
 
 - On a slow connection the check for updates no longer shows up as a failed service; the last count is kept.

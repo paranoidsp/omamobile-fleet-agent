@@ -189,6 +189,18 @@ def cmd_apply(args):
     applied_path = os.path.join(STATE, "applied.json")
     applied = load_json(applied_path, {})
     ts = time.strftime("%Y%m%dT%H%M%S")
+    # each profile keeps its own home screen: on a switch, what is there is put away under the profile that is left,
+    # before any layer writes; the new profile's own comes back after them
+    status_path = os.path.join(STATE, "status.json")
+    before = load_json(status_path, {})
+    now_profile = pick_profile(args.get("profile"))
+    switched = "profile" in before and before["profile"] != now_profile
+    layout = os.path.join(HOME, HOME_LAYOUT)
+    if switched and not dry and os.path.isfile(layout):
+        try:
+            place(layout, pins_path(before["profile"]))
+        except OSError:
+            pass
     res = {"created": [], "updated": [], "removed": [], "unchanged": 0, "conflicts": [], "errors": []}
     new_applied = dict(applied)
     # whiteouts: remove a file we applied earlier, only if the phone copy is still what we put there
@@ -232,14 +244,24 @@ def cmd_apply(args):
             new_applied[rel] = want
         except OSError as e:
             res["errors"].append(f"{rel}: {e}")
+    if switched and os.path.isfile(pins_path(now_profile)):
+        try:
+            if not os.path.isfile(layout) or digest(layout) != digest(pins_path(now_profile)):
+                res["updated"].append(HOME_LAYOUT + " (this profile's home screen)")
+                if not dry:
+                    if os.path.isfile(layout):
+                        place(layout, os.path.join(STATE, "backup", ts, HOME_LAYOUT))
+                    place(pins_path(now_profile), layout)
+        except OSError as e:
+            res["errors"].append(f"{HOME_LAYOUT}: {e}")
     status = {"repo": repo, "repo_commit": repo_commit(repo), "host": host, "phone": phone,
-              "profile": pick_profile(args.get("profile")), "at": now_iso(), "dry_run": dry,
+              "profile": now_profile, "at": now_iso(), "dry_run": dry,
               "created": len(res["created"]), "updated": len(res["updated"]), "removed": len(res["removed"]),
               "unchanged": res["unchanged"],
               "conflicts": res["conflicts"], "errors": res["errors"]}
     if not dry:
         save_json(applied_path, new_applied)
-        save_json(os.path.join(STATE, "status.json"), status)
+        save_json(status_path, status)
     if args.get("verbose", True):
         for k in ("created", "updated", "removed"):
             for rel in res[k]:
@@ -250,6 +272,13 @@ def cmd_apply(args):
             print(f"error   {e}")
     print(json.dumps({k: v for k, v in status.items() if k not in ("repo",)}))
     return 1 if res["errors"] else 0
+
+
+HOME_LAYOUT = ".config/omamobile/home.json"     # the home screen: pinned apps, pages, widgets
+
+
+def pins_path(profile):
+    return os.path.join(STATE, "pins", (profile or "none") + ".json")
 
 
 def read_list(text):

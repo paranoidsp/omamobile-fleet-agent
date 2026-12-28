@@ -125,6 +125,27 @@ with tempfile.TemporaryDirectory() as t:
         s = json.loads(r.stdout.strip().splitlines()[-1])
         ok(r.returncode == 0 and s["phone"] == "phone1-omamobile", "legacy home/ + hosts/ layout still read")
 
+    # each profile keeps its own home screen
+    pins = ".config/omamobile/home.json"
+    w(home, pins, "lab pins\n")
+    apply("--profile", "lab")
+    ok(rd(pins) == "lab pins\n", "the first apply under a profile changes no home screen")
+    apply("--profile", "carry")
+    ok(rd(pins) == "lab pins\n", "a profile with no home screen of its own keeps the one there is")
+    w(home, pins, "carry pins\n")
+    r, s = apply("--dry-run", "--profile", "lab")
+    ok(rd(pins) == "carry pins\n", "a dry run restores nothing")
+    apply("--profile", "lab")
+    ok(rd(pins) == "lab pins\n", "switching back brings that profile's pins")
+    apply("--profile", "lab")
+    w(home, pins, "lab pins, one more\n")
+    apply("--profile", "lab")
+    ok(rd(pins) == "lab pins, one more\n", "an apply without a switch leaves the pins alone")
+    apply("--profile", "carry")
+    ok(rd(pins) == "carry pins\n", "and the other profile has its own again")
+    apply("--profile", "lab")
+    ok(rd(pins) == "lab pins, one more\n", "what was pinned later is what comes back")
+
     # capture: manifest, exclude, secret filter, size limit, symlinks
     w(home, ".config/app/settings.conf", "theme=dark\n")
     w(home, ".config/app/leak.conf", "api_key = sk-abcdefghijklmnopqrstuvwxyz\n")
