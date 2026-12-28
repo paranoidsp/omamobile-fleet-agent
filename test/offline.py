@@ -141,4 +141,19 @@ with tempfile.TemporaryDirectory() as t:
     ok("home/.config/app/leak.conf" not in names and b"looks like a secret" in r.stderr, "capture drops secrets")
     ok("home/.config/app/big.conf" not in names and "home/.config/app/skipme.conf" not in names, "capture drops big + excluded")
     ok("home/.config/app/link" in names, "capture keeps symlinks")
+# a network too slow for checkupdates keeps the last count and is not a failure
+with tempfile.TemporaryDirectory() as slow:
+    code = """
+import importlib.machinery as m, importlib.util as u, json, subprocess, sys
+l = m.SourceFileLoader("h", sys.argv[1]); h = u.module_from_spec(u.spec_from_loader("h", l)); l.exec_module(h)
+h.write_atomic(h.CACHE_DIR + "/updates.json", {"checked_at": "x", "count": 3, "items": []})
+def late(*a, **k): raise subprocess.TimeoutExpired("checkupdates", 300)
+h.subprocess.run = late
+rc = h.updates()
+d = json.load(open(h.CACHE_DIR + "/updates.json"))
+print(rc, d["count"], "slow" in d["fetch_error"])
+"""
+    r = subprocess.run([sys.executable, "-c", code, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "omamobile-health")],
+                       env={**os.environ, "OMAMOBILE_HEALTH_ROOT": slow, "OMAMOBILE_HEALTH_NOEXEC": "0"}, capture_output=True, text=True)
+    ok(r.stdout.split() == ["0", "3", "True"], "a slow network keeps the last count and does not fail the unit")
 print(f"1..{n}")
