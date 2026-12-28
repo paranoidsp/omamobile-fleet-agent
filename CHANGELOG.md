@@ -3,6 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.7 (2026-12-28)
+
+- A lost-phone lock message now shows on the lock screen even with Do not disturb turned on.
+- Stopping Find my phone removes its card from the lock screen instead of leaving old ones behind.
+
 ## 0.4.6 (2026-12-24)
 
 - Ringing a lost phone is loud whatever the alert slider, Do not disturb and the volumes say, and it comes from the

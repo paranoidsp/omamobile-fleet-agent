@@ -176,6 +176,68 @@ try:
         kept = open(t + "/conf/feedbackd-profile").read() == profile and (os.path.exists(dnd_file) == dnd)
         ok(bool(heard and vol_ok and card_ok and restored and kept),
            f"always rings in {label} (speaker, vol=0.40, critical card, state restored)")
+
+    # Regression #118 (1): cmd_lock must omit -a so critical Lost phone bypasses Do not disturb.
+    w("/bin/omarchy-shell", "#!/bin/sh\necho \"$@\" >>%s/shell\nif [ \"$1\" = lock ] && [ \"$2\" = isLocked ]; then echo true; fi\n" % t, 0o755)
+    w("/bin/notify-send", "#!/bin/sh\nprintf '%%s\\n' \"$@\" >%s/lock-args\nexit 0\n" % t, 0o755)
+    for f in ("/cards", "/shell", "/lock-args"):
+        if os.path.exists(t + f):
+            os.remove(t + f)
+    r = subprocess.run([sys.executable, LOST, "lock", "--message", "Call owner"], capture_output=True, text=True)
+    lock_args = open(t + "/lock-args").read().splitlines() if os.path.exists(t + "/lock-args") else []
+    ok(r.returncode == 0 and lock_args == ["-u", "critical", "-h", "boolean:resident:true", "Lost phone", "Call owner"],
+       f"lock message omits -a and sends critical resident notification to bypass DND ({lock_args})")
+    # Restore waiting mock notify-send for subsequent ring-run test.
+    w("/bin/notify-send", "#!/bin/sh\necho \"$@\" >>%s/cards\ntrap 'exit 0' INT TERM\nwhile [ ! -e %s/press ]; do sleep .1; done\necho stop\n" % (t, t), 0o755)
+
+    # Regression #118 (2): stopping a ring forgets matching live + history keys (4.5), not dismiss.
+    for f in ("/cards", "/shell"):
+        if os.path.exists(t + f):
+            os.remove(t + f)
+    w("/state/omarchy/notifications/live.json", json.dumps([
+        {"key": "nLiveRing1", "summary": "Find my phone"},
+    ]))
+    w("/state/omarchy/notifications/history.json", json.dumps([
+        {"key": "nOldRing1", "summary": "Find my phone"},
+        {"key": "nKeepLost1", "summary": "Lost phone"},
+        {"key": "../bad", "summary": "Find my phone"},
+    ]))
+    p = ring()
+    wait(heard_from)
+    p.send_signal(signal.SIGTERM)
+    p.wait(5)
+    shell_log = open(t + "/shell").read().splitlines() if os.path.exists(t + "/shell") else []
+    ok("notifications forget nLiveRing1" in shell_log
+       and "notifications forget nOldRing1" in shell_log
+       and not any("notifications dismiss" in l for l in shell_log)
+       and not any("nKeepLost1" in l for l in shell_log)
+       and not any("../bad" in l for l in shell_log),
+       "ring stop forgets matching 4.5 live+history keys without dismiss or touching other cards")
+
+    # Regression #118 (2b): cmd_stop also forgets stale cards when unit is stopped.
+    w("/bin/systemctl", "#!/bin/sh\nexit 0\n", 0o755)
+    if os.path.exists(t + "/shell"):
+        os.remove(t + "/shell")
+    r = subprocess.run([sys.executable, LOST, "stop"], capture_output=True, text=True)
+    shell_log = open(t + "/shell").read().splitlines() if os.path.exists(t + "/shell") else []
+    ok(r.returncode == 0
+       and "notifications forget nLiveRing1" in shell_log
+       and "notifications forget nOldRing1" in shell_log
+       and not any("nKeepLost1" in l for l in shell_log),
+       "stop command also forgets stale 4.5 Find my phone cards")
+
+    # Regression #118 (2c): legacy 4.0.6 per-file notification store forgets matching filename.
+    shutil.rmtree(t + "/state/omarchy/notifications", ignore_errors=True)
+    w("/state/omarchy/notifications/history/1700-1.json", json.dumps({"summary": "Find my phone"}))
+    w("/state/omarchy/notifications/history/1700-2.json", json.dumps({"summary": "Lost phone"}))
+    w("/state/omarchy/notifications/history/bad-name.json", json.dumps({"summary": "Find my phone"}))
+    if os.path.exists(t + "/shell"):
+        os.remove(t + "/shell")
+    r = subprocess.run([sys.executable, LOST, "stop"], capture_output=True, text=True)
+    shell_log = open(t + "/shell").read().splitlines() if os.path.exists(t + "/shell") else []
+    ok(r.returncode == 0
+       and shell_log == ["notifications forget 1700-1.json"],
+       "stop command forgets matching legacy 4.0.6 notification file only")
 finally:
     for k in reversed(kids):
         k.poll() is None and k.terminate()

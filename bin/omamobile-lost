@@ -291,6 +291,58 @@ def stop_saying():
             pass
 
 
+def notification_dir():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "omarchy", "notifications")
+
+
+def notification_keys(summary, ndir=None):
+    """Keys (Omarchy 4.5) or file names (4.0.6) of notifications matching this exact summary."""
+    ndir = ndir or notification_dir()
+    keys = []
+    seen = set()
+
+    def add(k, pattern):
+        if isinstance(k, str) and re.fullmatch(pattern, k) and k not in seen:
+            seen.add(k)
+            keys.append(k)
+
+    def scan_records(obj):
+        items = obj if isinstance(obj, list) else [obj] if isinstance(obj, dict) else []
+        for e in items:
+            if isinstance(e, dict) and e.get("summary") == summary:
+                add(e.get("key"), r"[A-Za-z0-9_-]{1,120}")
+
+    history_json = os.path.join(ndir, "history.json")
+    live_json = os.path.join(ndir, "live.json")
+    if os.path.exists(history_json) or os.path.exists(live_json):
+        for path in (live_json, history_json):
+            try:
+                with open(path) as f:
+                    scan_records(json.load(f))
+            except (OSError, ValueError):
+                continue
+    else:
+        for pattern in (os.path.join(ndir, "*.json"), os.path.join(ndir, "history", "*.json")):
+            for path in sorted(glob.glob(pattern)):
+                try:
+                    with open(path) as f:
+                        obj = json.load(f)
+                    if isinstance(obj, dict) and obj.get("summary") == summary:
+                        add(os.path.basename(path), r"[0-9]+-[0-9]+\.json")
+                except (OSError, ValueError):
+                    continue
+    return keys
+
+
+def forget_cards(summary=CARD):
+    """Forget matching notifications from live and history stores so no stale card stays on the lock screen."""
+    keys = notification_keys(summary)
+    for key in keys:
+        run(["omarchy-shell", "notifications", "forget", key], timeout=5)
+    return keys
+
+
 def show_card():
     # No app name: with Do not disturb on, Omarchy's shell shows a critical notification only from "notify-send" itself.
     try:
@@ -391,8 +443,24 @@ def cmd_ring_run(a):
             run(["wpctl", "set-mute", st["sink"], "1" if st["muted"] else "0"])
         stop_saying()
         if card and card.poll() is None:
-            card.send_signal(signal.SIGINT)  # notify-send takes its notification down
-        run(["omarchy-shell", "notifications", "dismiss", CARD], timeout=5)
+            forget_cards(CARD)
+            if card.poll() is None:
+                try:
+                    card.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    card.send_signal(signal.SIGINT)  # notify-send takes its notification down
+                    try:
+                        card.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        card.kill()
+                        card.wait(timeout=0.5)
+            # Let Omarchy's 250 ms store saveTimer flush, then forget any card archived while closing.
+            time.sleep(0.35)
+            forget_cards(CARD)
+        else:
+            if card is not None:
+                time.sleep(0.35)
+            forget_cards(CARD)
     return 0
 
 
@@ -413,6 +481,7 @@ def cmd_ring(a):
 
 def cmd_stop(_a):
     rc, _, err = run(["systemctl", "--user", "stop", UNIT])
+    forget_cards(CARD)
     print(json.dumps({"stopped": rc == 0, "error": err[:200] if rc else None}))
     return 0
 
@@ -438,7 +507,8 @@ def cmd_lock(a):
     msg = a.get("message")
     pw = require_password()
     if msg:
-        run(["notify-send", "-u", "critical", "-a", "Owner", "-h", "boolean:resident:true", "Lost phone", msg])
+        # No app name: with Do not disturb on, Omarchy's shell shows a critical notification only from "notify-send" itself.
+        run(["notify-send", "-u", "critical", "-h", "boolean:resident:true", "Lost phone", msg])
     rc, out, err = run(["omarchy-shell", "lock", "lock"])
     if rc != 0 or locked() is not True:
         run(["omarchy-system-lock"])
