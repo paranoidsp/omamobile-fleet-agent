@@ -9,8 +9,9 @@
                                              except to the caller: no online geolocation lookup.
   omamobile-lost ring [--seconds N] [--sound FILE] [--volume 0-1]   loud sound + vibration, whatever the alert slider,
                                              Do not disturb and the volumes say, and from the phone's own speaker even
-                                             with earphones connected; screen woken. A button on the phone ends it,
-                                             on the lock screen too, and so does a volume key.
+                                             with earphones connected; screen woken. It rings until Stop is pressed on the
+                                             phone (lock screen or notification) or `stop` is run here; --seconds N ends it
+                                             sooner. A day at most. The phone doesn't sleep meanwhile.
                                              Runs as a transient user unit (omamobile-lost-ring) so it outlives
                                              the SSH session; restores volume and mute afterwards.
   omamobile-lost stop                        stop a ring early
@@ -44,6 +45,7 @@ SOUNDS = ["/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga",
           "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
           "/usr/share/sounds/freedesktop/stereo/bell.oga"]
 UNIT = "omamobile-lost-ring"
+UNTIL_FOUND = 86400  # seconds: "until Stop", with an end after a day
 CARD = "Find my phone"
 # Root fallback when the user cannot open the haptics device: rumble DEVICE for SECONDS.
 RUMBLE_HELPER = r"""
@@ -381,7 +383,7 @@ def rumble(fd, ms=800):
 
 def cmd_ring_run(a):
     """The ring itself (inside the transient unit)."""
-    secs = int(a.get("seconds", 30))
+    secs = int(a.get("seconds", UNTIL_FOUND))
     vol = str(min(max(float(a.get("volume", 1.0)), 0.0), 1.0))  # tests at night use a low volume
     sound = a.get("sound") or next((s for s in SOUNDS if os.path.exists(s)), None)
     since = datetime.now().strftime("%H:%M")
@@ -470,11 +472,13 @@ def cmd_ring(a):
         print("omamobile-lost: ring needs the script on disk (the fleet host writes it to $XDG_RUNTIME_DIR)", file=sys.stderr)
         return 2
     run(["systemctl", "--user", "stop", UNIT])
-    args = ["systemd-run", "--user", "--collect", f"--unit={UNIT}", "--quiet", sys.executable, me, "ring-run",
-            "--seconds", str(int(a.get("seconds", 30))), "--volume", str(a.get("volume", "1.0"))] + \
+    secs = int(a.get("seconds", UNTIL_FOUND))
+    args = ["systemd-run", "--user", "--collect", f"--unit={UNIT}", "--quiet",
+            "systemd-inhibit", "--what=sleep", "--who=Find my phone", "--why=ringing until it is found", "--mode=block",
+            sys.executable, me, "ring-run", "--seconds", str(secs), "--volume", str(a.get("volume", "1.0"))] + \
         (["--sound", a["sound"]] if a.get("sound") else [])
     rc, out, err = run(args)
-    print(json.dumps({"ringing": rc == 0, "seconds": int(a.get("seconds", 30)), "unit": UNIT, "before": sink_state((speaker() or ["@DEFAULT_AUDIO_SINK@"])[0]),
+    print(json.dumps({"ringing": rc == 0, "seconds": secs, "unit": UNIT, "before": sink_state((speaker() or ["@DEFAULT_AUDIO_SINK@"])[0]),
                       "error": err[:200] if rc else None}))
     return 0 if rc == 0 else 1
 

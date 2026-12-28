@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.10 (2026-12-29)
+
+- Find my phone rings until Stop is pressed (a day at most), and the phone stays awake while it rings. Before, it stopped by itself after 30 seconds.
+
 ## 0.4.9 (unreleased)
 
 - Each settings profile keeps its own home screen: pinned apps and pages are put away when a profile is left and come back with it.
