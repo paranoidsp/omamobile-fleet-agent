@@ -13,6 +13,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-health bin/omamobile-user bin/omamobile-profile bin/omamobile-lost test/offline.py test/profile.py test/ring.py \
   || fail "python parses"
 for f in bin/* install test/all test/offline.py test/profile.py test/ring.py PKGBUILD omamobile-fleet-agent.install vendor/systemd/system/*; do
+  [[ -d $f ]] && continue   # bin/__pycache__, left by an earlier run of these tests
   grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
 done
 pass "parse + SPDX"
