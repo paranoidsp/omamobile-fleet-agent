@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory() as t:
     # the per-phone fine-grained token: kept by carry, classic tokens flagged, expiry reported
     w(repo, "profiles/carry/profile.toml", '[credentials]\ntoken = ".config/omamobile/github-credentials"\n'
       'absent = [".ssh/id_*", ".config/gh/hosts.yml", "git/*/.secrets/**", ".config/omamobile/github-*"]\n')
-    w(home, ".config/omamobile/github-credentials", "https://kv:github_pat_XXXX@github.com\n")
+    w(home, ".config/omamobile/github-credentials", "https://alex:github_pat_XXXX@github.com\n")
     os.chmod(os.path.join(home, ".config/omamobile/github-credentials"), 0o600)
     w(home, ".config/omamobile/github-credentials.expires", "2000-01-01\n")
 
@@ -133,10 +133,10 @@ with tempfile.TemporaryDirectory() as t:
     ok(out["github_token"]["fine_grained"] and out["github_token"]["days_left"] < 0 and out["github_token"]["mode_ok"]
        and ".config/omamobile/github-credentials" not in out["credentials_present"], "per-phone token kept, expiry reported, mode 0600")
     ok("github_pat_" not in json.dumps(out), "check never prints the token")
-    w(home, ".config/omamobile/github-credentials", "https://kv:ghp_classic@github.com\n")
+    w(home, ".config/omamobile/github-credentials", "https://alex:ghp_classic@github.com\n")
     rc, out, _ = P("check")
     ok(rc == 1 and any("classic" in p for p in out["problems"]), "a classic PAT in the token file fails the check")
-    w(home, ".config/omamobile/github-credentials", "https://kv:github_pat_XXXX@github.com\n")
+    w(home, ".config/omamobile/github-credentials", "https://alex:github_pat_XXXX@github.com\n")
     rc, out, _ = P("disarm")
     ok(out["disarmed"] == carry_id and not ex(fr, "/var/lib/omamobile/profile/armed.json"), "disarm clears the auto-revert")
     rc, out, _ = P("check")
