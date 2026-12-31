@@ -29,12 +29,27 @@ for f in usr/bin/omamobile-health usr/bin/omamobile-user usr/bin/omamobile-profi
          usr/lib/systemd/system/omamobile-health-updates.service usr/lib/systemd/system/omamobile-health-updates.timer; do
   [[ -f $r/$f ]] || fail "install stages $f"
 done
-for t in omamobile-health.timer omamobile-health-updates.timer; do
-  [[ -f $r/usr/lib/systemd/system/timers.target.wants/$(readlink "$r/usr/lib/systemd/system/timers.target.wants/$t") ]] || fail "$t enabled"
-done
+[[ -z $(find "$r" -path '*.wants/*' -o -path '*.requires/*') ]] || fail "the package switches nothing on"
 grep -qx 'ExecStart=/usr/bin/omamobile-health snapshot' "$r/usr/lib/systemd/system/omamobile-health.service" || fail "unit runs snapshot"
 grep -qE '^Listen' "$r"/usr/lib/systemd/system/*.service "$r"/usr/lib/systemd/system/*.timer && fail "no listening sockets"
-pass "install stages the layout, timers enabled, no sockets"
+pass "install stages the layout, nothing switched on, no sockets"
+
+# a new phone gets no timers; one updated from before 0.4.11, where the package had them on, keeps them
+mkdir -p "$tmp/fake"
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$tmp/systemctl" > "$tmp/fake/systemctl"
+cat > "$tmp/fake/vercmp" <<'F'
+#!/bin/sh
+[ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ] && echo -1 || echo 1
+F
+chmod +x "$tmp/fake/systemctl" "$tmp/fake/vercmp"
+script() { : > "$tmp/systemctl"; PATH="$tmp/fake:$PATH" bash -c '. ./omamobile-fleet-agent.install; "$@"' _ "$@" >/dev/null; }
+script post_install 0.4.11-1
+grep -qE '^(enable|start)' "$tmp/systemctl" && fail "a new install switches nothing on"
+script post_upgrade 0.4.11-1 0.4.10-1
+grep -qx 'enable omamobile-health.timer omamobile-health-updates.timer' "$tmp/systemctl" || fail "an update from 0.4.10 keeps the timers on"
+script post_upgrade 0.4.12-1 0.4.11-1
+grep -q '^enable' "$tmp/systemctl" && fail "later updates leave the owner's choice alone"
+pass "timers: off on a new phone, kept on through the update"
 if command -v systemd-analyze >/dev/null; then
   out=$(SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no "$r"/usr/lib/systemd/system/omamobile-health*.service 2>&1 \
     | grep -v -E 'is not executable|not found|Unit .* not found' || true)

@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.11 (unreleased)
+
+- On a newly set up phone the health snapshots are off until you switch them on. A phone that already had them keeps them.
+
 ## 0.4.10 (2026-12-29)
 
 - Find my phone rings until Stop is pressed (a day at most), and the phone stays awake while it rings. Before, it stopped by itself after 30 seconds.

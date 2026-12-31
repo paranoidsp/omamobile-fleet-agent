@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Stage omamobile-fleet-agent into DESTDIR. Enables its timers through vendor wants links; changes nothing on
-# the running system by itself.
+# Stage omamobile-fleet-agent into DESTDIR. Nothing is enabled: the health timers are off until the owner
+# switches them on; changes nothing on the running system by itself.
 #   ./install DESTDIR
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
@@ -15,10 +15,6 @@ install -Dm644 vendor/polkit/org.omamobile.profile.policy "$destination/usr/shar
 install -Dm644 version "$destination/usr/share/omamobile-fleet-agent/version"
 for u in omamobile-health.service omamobile-health.timer omamobile-health-updates.service omamobile-health-updates.timer; do
   install -Dm644 "vendor/systemd/system/$u" "$destination/usr/lib/systemd/system/$u"
-done
-install -d "$destination/usr/lib/systemd/system/timers.target.wants"
-for t in omamobile-health.timer omamobile-health-updates.timer; do
-  ln -sfn "../$t" "$destination/usr/lib/systemd/system/timers.target.wants/$t"
 done
 install -Dm644 README.md "$destination/usr/share/doc/omamobile-fleet-agent/README.md"
 install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-fleet-agent/LICENSE"
