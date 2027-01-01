@@ -15,6 +15,7 @@ applies the root-owned part. Layers (a later one wins; <path>.omamobile-delete i
   settings/                 omamobile-set's values (never touched here or by omamobile-user)
 
   omamobile-profile list | status | check [NAME]          (status/check: JSON, exit 0 = the phone matches)
+  omamobile-profile describe NAME                         what the profile holds besides settings (JSON), changes nothing
   omamobile-profile plan NAME                             what root-apply would change (JSON), changes nothing
   omamobile-profile credentials NAME                      files profile.toml wants absent that exist (rel + sha256)
   omamobile-profile remove-credentials NAME --list-b64 S  remove exactly these files (each with its sha256)
@@ -450,6 +451,42 @@ def cmd_remove_credentials(a, name):
     return 0
 
 
+# ---------- describe ----------
+
+def needs_password(repo, name, phone):
+    """The root part of a switch needs the owner's password when it leaves carry or turns the test unlock on."""
+    return current().get("name") == "carry" or "/etc/omamobile/dev-unlock" in system_layers(repo, name, phone)[0]
+
+
+def describe(a, name):
+    """What profile NAME does besides its settings, for a person to read before switching. Read only, and no file
+    under /etc is opened: some are root's alone."""
+    repo = repo_of(a)
+    if name not in profiles(repo):
+        die(f"no profile {name!r} (have: {', '.join(profiles(repo)) or 'none'})")
+    phone = phone_of(a, repo)
+    base = os.path.join(repo, "profiles", name)
+    system, files = {}, []
+    for rel in sorted(walk(base)):
+        if rel == "profile.toml":
+            continue
+        off = rel.endswith(WHITEOUT)
+        path = rel[:-len(WHITEOUT)] if off else rel
+        if path.startswith(SYSDIR + "/"):
+            system["/" + path[len(SYSDIR) + 1:]] = not off
+        elif not off:
+            files.append(path)
+    desired, whiteouts = system_layers(repo, name, phone)
+    unlock = "/etc/omamobile/dev-unlock"
+    applied = load_json(os.path.join(STATE, "system-applied.json"), {}) or {}
+    # after the switch: a layer holds it, or it is there now and neither whited out nor put there by a profile
+    test_unlock = unlock in desired or (os.path.exists(PREFIX + unlock) and unlock not in whiteouts and unlock not in applied)
+    cr = profile_toml(repo, name).get("credentials") or {}
+    return {"profile": name, "asks_password": needs_password(repo, name, phone), "test_unlock": test_unlock,
+            "system": [{"path": k, "on": v} for k, v in sorted(system.items())], "files": files,
+            "credentials_unwanted": list(cr.get("absent", [])), "credentials_restored": bool(cr.get("restore"))}
+
+
 # ---------- check ----------
 
 def check_report(a, name=None):
@@ -502,17 +539,14 @@ def root_command(needs_password, me, tail, installed):
 
 def cmd_switch(a, name):
     """On the phone itself. The root part needs the owner's password whenever the switch could open the test unlock."""
-    cur = current().get("name")
     repo = repo_of(a)
     if name not in profiles(repo):
         die(f"no profile {name!r} (have: {', '.join(profiles(repo)) or 'none'})")
-    desired, _ = system_layers(repo, name, phone_of(a, repo))
-    opens_unlock = "/etc/omamobile/dev-unlock" in desired
     me = PREFIX + BIN_REL if os.path.isfile(PREFIX + BIN_REL) else os.path.abspath(sys.argv[0])
     tail = ["root-apply", name, "--user", pwd.getpwuid(os.getuid()).pw_name, "--repo", repo]
     if a.get("phone"):
         tail += ["--phone", a["phone"]]
-    cmd = root_command(cur == "carry" or opens_unlock, me, tail, os.path.isfile(INSTALLED))
+    cmd = root_command(needs_password(repo, name, phone_of(a, repo)), me, tail, os.path.isfile(INSTALLED))
     if os.environ.get("OMAMOBILE_PROFILE_AUTH"):
         cmd = os.environ["OMAMOBILE_PROFILE_AUTH"].split() + [sys.executable, me] + tail
     # stdout carries one JSON document, the final report (the Settings app parses it); the steps' own output goes
@@ -580,6 +614,9 @@ def main(argv):
         return cmd_undo(a)
     if not pos:
         die(f"{cmd}: which profile?")
+    if cmd == "describe":
+        print(json.dumps(describe(a, pos[0]), indent=1))
+        return 0
     if cmd == "plan":
         repo = repo_of(a)
         rows, refused = system_plan(repo, pos[0], phone_of(a, repo))

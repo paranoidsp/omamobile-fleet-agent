@@ -3,6 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.15 (unreleased)
+
+- `omamobile-profile describe NAME` says what a profile does besides settings (test unlock, system files, files in your
+  home, whether switching asks for your password). It changes nothing. Settings shows it on a profile's page.
+
 ## 0.4.14 (unreleased)
 
 - Examples in the programs' help name a made-up phone.

@@ -223,7 +223,8 @@ with tempfile.TemporaryDirectory() as t:
        "without the package: pkexec python3 (generic prompt), still the password")
     ok(pm.root_command(False, "/var/lib/x", tail, True)[:2] == ["sudo", "-n"], "no password needed: sudo -n")
     src = open(PROFILE).read()
-    ok("root_command(cur == \"carry\" or opens_unlock" in src, "leaving carry or opening the test unlock asks for the owner's password (pkexec)")
+    ok("root_command(needs_password(" in src and 'return current().get("name") == "carry" or "/etc/omamobile/dev-unlock" in' in src,
+       "leaving carry or opening the test unlock asks for the owner's password (pkexec)")
     pol = os.path.join(ROOT, "usr/share/polkit-1/actions/org.omamobile.profile.policy")
     import xml.etree.ElementTree as ET
     try:
@@ -237,6 +238,21 @@ with tempfile.TemporaryDirectory() as t:
     except (OSError, ET.ParseError, AttributeError):
         good = False
     ok(good, "polkit action installed: one action, exec.path = the packaged omamobile-profile, auth_admin (no _keep)")
+
+    # describe: what a profile does besides settings, changing nothing
+    rc, _, _ = P("root-apply", "carry")
+    rc, d, _ = P("describe", "lab")
+    ok(rc == 0 and d["test_unlock"] and d["asks_password"] and d["credentials_restored"]
+       and {"path": "/etc/omamobile/dev-unlock", "on": True} in d["system"] and d["files"] == [".local/state/omarchy/indicators/stay-awake"],
+       f"describe lab: test unlock on, asks for the password ({d})")
+    rc, d, _ = P("describe", "carry")
+    ok(rc == 0 and not d["test_unlock"] and d["asks_password"] and ".ssh/id_*" in d["credentials_unwanted"]
+       and {"path": "/etc/omamobile/dev-unlock", "on": False} in d["system"] and d["files"] == [".config/a.conf", ".local/state/omarchy/toggles/omamobile-sleep"],
+       f"describe carry: what it takes away is off, whiteouts are no files ({d})")
+    ok(not ex(fr, "/etc/omamobile/dev-unlock") and json.load(open(os.path.join(fr, "var/lib/omamobile/profile/current.json")))["name"] == "carry",
+       "describe changes nothing")
+    rc, _, err = P("describe", "nope")
+    ok(rc == 2 and "no profile" in err, "describe: an unknown profile is an error")
 
     # omamobile-lost
     lost = module(LOST, "omamobile_lost_t")
