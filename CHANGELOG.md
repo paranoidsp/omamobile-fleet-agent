@@ -3,7 +3,7 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
-## 0.4.13 (unreleased)
+## 0.4.14 (unreleased)
 
 - Examples in the programs' help name a made-up phone.
 
