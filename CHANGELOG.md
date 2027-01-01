@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.13 (unreleased)
+
+- Examples in the programs' help name a made-up phone.
+
 ## 0.4.12 (unreleased)
 
 - On a newly set up phone the health snapshots are off until you switch them on. A phone that already had them keeps them.

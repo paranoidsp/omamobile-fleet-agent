@@ -18,7 +18,7 @@ Repo layout (default ~/.local/share/omamobile-user/repo, a mirror the fleet host
                            omamobile-profile recorded in /var/lib/omamobile/profile/current.json. A layer's @system/
                            and profile.toml belong to omamobile-profile; settings/ belongs to omamobile-set.
 <phone> is --phone, else $OMAMOBILE_USER_PHONE, else the first of phones/<hostname>, phones/<hostname without
-"-omamobile"> that exists (op7t-omamobile -> phones/op7t). The older layout (home/ + hosts/<hostname>/home/) is
+"-omamobile"> that exists (phone-a-omamobile -> phones/phone-a). The older layout (home/ + hosts/<hostname>/home/) is
 still read.
 
 apply, per file: missing on the phone -> create; equal -> nothing; phone copy unchanged since the last apply ->

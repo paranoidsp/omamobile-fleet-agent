@@ -29,7 +29,7 @@ applies the root-owned part. Layers (a later one wins; <path>.omamobile-delete i
   omamobile-profile history
 
 Options: --repo DIR (default the user's mirror ~/.local/share/omamobile-user/repo), --phone NAME (default from
-the hostname, op7t-omamobile -> op7t), --user NAME (whose $HOME/mirror, for root commands; default $SUDO_USER or
+the hostname, phone-a-omamobile -> phone-a), --user NAME (whose $HOME/mirror, for root commands; default $SUDO_USER or
 $PKEXEC_UID's user).
 
 @system allowlist (anything else is refused): /etc/omamobile/**; /etc/sudoers.d/omamobile-profile-* (visudo -cf,
